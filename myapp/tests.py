@@ -17,12 +17,18 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from .device_ingest import generate_device_token, hash_device_token
+from django.contrib.auth import get_user_model
+
+from .management.commands.check_measurements import analyze_rows
 from .models import (
+    Alert,
+    AlertStatusHistory,
     AnalysisWindow,
     Bridge,
     Device,
     DeviceMeasurement,
     Measurement,
+    RiskResult,
     Sensor,
 )
 
@@ -30,6 +36,14 @@ from .models import (
 DEVICE_ID = "20:E7:C8:65:D8:FC"
 MEASUREMENTS_URL = "/api/v1/measurements/"
 DEVICES_URL = "/api/v1/devices/"
+ALERTS_URL = "/api/v1/alerts/"
+
+
+def login(client, username="operator"):
+    """쓰기 API 테스트용 사용자 토큰 인증."""
+    user, _ = get_user_model().objects.get_or_create(username=username)
+    client.force_authenticate(user=user)
+    return user
 
 
 def make_payload(**measurement_overrides):
@@ -721,6 +735,18 @@ class DeviceStatusTests(DeviceIngestTestBase):
         )
 
     def test_devices_are_read_only(self):
+        # 로그인하지 않으면 권한 검사에서 먼저 401
+        response = self.client.post(
+            DEVICES_URL,
+            {"device_id": "X"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+        # 로그인해도 장치 등록은 관리 명령으로만 (405)
+        login(self.client)
+
         response = self.client.post(
             DEVICES_URL,
             {"device_id": "X"},
@@ -736,6 +762,8 @@ class DeviceStatusTests(DeviceIngestTestBase):
 class AnalysisWindowLinkTests(DeviceIngestTestBase):
 
     def test_window_links_device_measurements(self):
+        login(self.client)
+
         ids = [
             self.post(make_payload()).data["measurement_id"]
             for _ in range(2)
@@ -769,6 +797,8 @@ class AnalysisWindowLinkTests(DeviceIngestTestBase):
 class SensorMeasurementRouteTests(DeviceIngestTestBase):
 
     def test_batch_moved_to_sensor_measurements(self):
+        login(self.client)
+
         Sensor.objects.create(
             bridge=self.other_bridge,
             sensor_id="ACC_BOX_01",
@@ -896,3 +926,223 @@ class RegisterDeviceCommandTests(TestCase):
 
         self.assertNotIn("장치 토큰", output)
         self.assertFalse(Device.objects.get().is_active)
+
+
+# =========================================================
+# API 권한: 조회는 공개, 쓰기는 로그인 토큰 필요
+# =========================================================
+class ApiPermissionTests(DeviceIngestTestBase):
+
+    def test_read_is_public(self):
+        self.assertEqual(self.client.get("/api/v1/bridges/").status_code, 200)
+        self.assertEqual(self.client.get(ALERTS_URL).status_code, 200)
+
+    def test_write_requires_login(self):
+        body = {"bridge_id": "BOX_02", "bridge_type": "STEEL_BOX"}
+
+        response = self.client.post("/api/v1/bridges/", body, format="json")
+        self.assertEqual(response.status_code, 401)
+        self.assertFalse(Bridge.objects.filter(bridge_id="BOX_02").exists())
+
+        login(self.client)
+
+        response = self.client.post("/api/v1/bridges/", body, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def test_ai2_ingest_requires_login(self):
+        response = self.client.post(
+            "/api/v1/ai2-analysis-results/ingest/", {}, format="json"
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_device_ingest_keeps_device_token_auth(self):
+        # 사용자 토큰 없이 장치 토큰만으로 저장된다.
+        self.assertEqual(self.post(make_payload()).status_code, 201)
+        # 장치 토큰이 없으면 기존과 같이 401 UNAUTHORIZED.
+        response = self.post(make_payload(), token="")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.data["code"], "UNAUTHORIZED")
+
+
+# =========================================================
+# 알림 API: 조회·after_id·읽음·처리 상태
+# =========================================================
+class AlertApiTests(DeviceIngestTestBase):
+
+    def setUp(self):
+        super().setUp()
+
+        window = AnalysisWindow.objects.create(
+            window_id="WIN-ALERT",
+            bridge=self.bridge,
+            start_at=timezone.now() - timedelta(seconds=10),
+            end_at=timezone.now(),
+        )
+
+        self.alerts = []
+
+        for index, level in enumerate(["WARNING", "DANGER", "WARNING"]):
+            risk = RiskResult.objects.create(
+                bridge=self.bridge,
+                window=window,
+                risk_score=60 + index,
+                risk_level=level,
+                model_version=f"test-{index}",
+            )
+            self.alerts.append(
+                Alert.objects.create(
+                    bridge=self.bridge,
+                    risk_result=risk,
+                    risk_level=level,
+                )
+            )
+
+    def ids(self, response):
+        return [item["id"] for item in response.data]
+
+    def test_list_includes_bridge_id(self):
+        response = self.client.get(ALERTS_URL)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data[0]["bridge_id"], "BRIDGE_DEV")
+        self.assertIn("alert_id", response.data[0])
+
+    def test_after_id_returns_newer_alerts_ascending(self):
+        first = self.alerts[0].id
+
+        response = self.client.get(ALERTS_URL, {"after_id": first})
+
+        self.assertEqual(
+            self.ids(response),
+            [self.alerts[1].id, self.alerts[2].id],
+        )
+
+        response = self.client.get(
+            ALERTS_URL, {"after_id": self.alerts[2].id}
+        )
+        self.assertEqual(response.data, [])
+
+    def test_after_id_combines_with_filters(self):
+        response = self.client.get(
+            ALERTS_URL,
+            {"after_id": 0, "risk_level": "WARNING"},
+        )
+
+        self.assertEqual(
+            self.ids(response),
+            [self.alerts[0].id, self.alerts[2].id],
+        )
+
+    def test_after_id_must_be_non_negative_integer(self):
+        for value in ("abc", "-1"):
+            response = self.client.get(ALERTS_URL, {"after_id": value})
+            self.assertEqual(response.status_code, 400, value)
+
+    def test_alert_create_update_delete_not_allowed(self):
+        login(self.client)
+        url = f"{ALERTS_URL}{self.alerts[0].id}/"
+
+        self.assertEqual(self.client.post(ALERTS_URL, {}).status_code, 405)
+        self.assertEqual(self.client.put(url, {}).status_code, 405)
+        self.assertEqual(self.client.patch(url, {}).status_code, 405)
+        self.assertEqual(self.client.delete(url).status_code, 405)
+        self.assertEqual(Alert.objects.count(), 3)
+
+    def test_read_and_status_are_separate_and_need_login(self):
+        alert = self.alerts[0]
+        read_url = f"{ALERTS_URL}{alert.id}/read/"
+        status_url = f"{ALERTS_URL}{alert.id}/status/"
+
+        self.assertEqual(self.client.post(read_url).status_code, 401)
+
+        user = login(self.client)
+
+        response = self.client.post(read_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["is_read"])
+        self.assertEqual(response.data["status"], "UNCONFIRMED")
+
+        response = self.client.post(
+            status_url,
+            {"status": "INSPECTING", "note": "현장 확인"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["status"], "INSPECTING")
+
+        history = AlertStatusHistory.objects.get(alert=alert)
+        self.assertEqual(history.to_status, "INSPECTING")
+        self.assertEqual(history.changed_by, user)
+
+    def test_summary_counts_unread(self):
+        login(self.client)
+        self.client.post(f"{ALERTS_URL}{self.alerts[0].id}/read/")
+
+        response = self.client.get(f"{ALERTS_URL}summary/")
+
+        self.assertEqual(response.data["total_count"], 3)
+        self.assertEqual(response.data["unread_count"], 2)
+
+
+# =========================================================
+# 1초 기록 누락·중복 점검 명령
+# =========================================================
+class CheckMeasurementsTests(DeviceIngestTestBase):
+
+    def save(self, uptime_ms, received_at, **overrides):
+        payload = make_payload(uptime_ms=uptime_ms, **overrides)
+        payload["received_at"] = received_at.isoformat()
+        response = self.post(payload)
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def run_command(self, *args):
+        out = io.StringIO()
+        call_command("check_measurements", *args, stdout=out)
+        return out.getvalue()
+
+    def test_analyze_rows_finds_gap_duplicate_and_reboot(self):
+        base = timezone.now()
+        uptimes = [1000, 2030, 3060, 6150, 7180, 500, 1530]
+        rows = [
+            (i, uptime, base + timedelta(seconds=i), base + timedelta(seconds=i + 2))
+            for i, uptime in enumerate(uptimes)
+        ]
+        # 같은 기록(uptime_ms·received_at 동일)을 다른 event_id로 다시 받은 경우
+        rows.insert(2, (99, rows[1][1], rows[1][2], rows[1][3]))
+
+        result = analyze_rows(rows)
+
+        self.assertEqual(result["period_ms"], 1030)
+        self.assertEqual(len(result["gaps"]), 1)
+        self.assertEqual(result["missing"], 2)  # 3060 → 6150
+        self.assertEqual(result["duplicates"], 1)
+        self.assertEqual(len(result["reboots"]), 1)  # 7180 → 500
+        self.assertEqual(result["lags"][0], 2.0)
+
+    def test_command_reports_clean_sequence(self):
+        base = timezone.now() - timedelta(minutes=5)
+
+        for i in range(5):
+            self.save(1000 + 1030 * i, base + timedelta(seconds=i))
+
+        output = self.run_command("--bridge-id", "BRIDGE_DEV", "--minutes", "30")
+
+        self.assertIn(DEVICE_ID, output)
+        self.assertIn("저장 건수: 5", output)
+        self.assertIn("누락: 0구간", output)
+        self.assertIn("결과: 누락·중복 없음", output)
+
+    def test_command_reports_gap(self):
+        base = timezone.now() - timedelta(minutes=5)
+
+        for i, uptime in enumerate([1000, 2030, 3060, 4090, 7180]):
+            self.save(uptime, base + timedelta(seconds=i))
+
+        output = self.run_command("--device-id", DEVICE_ID.lower())
+
+        self.assertIn("누락: 1구간, 약 2건", output)
+        self.assertIn("결과: 누락 또는 중복 있음", output)
+
+    def test_command_with_no_rows(self):
+        output = self.run_command("--bridge-id", "NONE")
+        self.assertIn("조건에 맞는 기록이 없습니다.", output)

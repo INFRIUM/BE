@@ -779,6 +779,12 @@ class AI2AnalysisResultIngestSerializer(serializers.Serializer):
 # 위험 알림
 # =========================================================
 class AlertSerializer(serializers.ModelSerializer):
+    # bridge(정수 PK)와 함께 교량 문자열 ID를 준다.
+    bridge_id = serializers.CharField(
+        source="bridge.bridge_id",
+        read_only=True,
+    )
+
     class Meta:
         model = Alert
         fields = "__all__"

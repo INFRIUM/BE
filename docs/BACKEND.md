@@ -30,9 +30,10 @@ BE/
     ├── views.py           # HW 수신·배치·필터·상태 변경·AI② 저장
     ├── device_ingest.py   # HW 수신 본문 검증, 장치 토큰 해시
     ├── urls.py            # DefaultRouter, 인증 라우트
-    ├── management/commands/register_device.py  # 장치 등록·토큰 발급
+    ├── management/commands/register_device.py     # 장치 등록·토큰 발급
+    ├── management/commands/check_measurements.py  # 1초 기록 누락·중복·지연 점검
     ├── migrations/        # 0001–0007 스키마 이력
-    └── tests.py           # HW 수신·조회·장치 상태·등록 명령 테스트
+    └── tests.py           # HW 수신·조회·장치 상태·권한·알림·명령 테스트
 ```
 
 개발 DB와 접속 사용자를 준비하고 `.env.example`을 `.env`로 복사해 실제 값을 채운 뒤 BE 디렉터리에서 실행한다.
@@ -329,13 +330,21 @@ GET /api/v1/sensor-measurements/?bridge_id=BRIDGE-01&sensor_id=ACC-01&from=2026-
 Authorization: Token <token>
 ```
 
-`me/logout`은 `IsAuthenticated`, 회원가입·로그인은 `AllowAny`다. 전역 설정의 TokenAuthentication은 전달된 토큰을 해석한다. 전역 기본 권한 및 데이터 ViewSet별 인증 강제 설정은 없으므로 데이터 CRUD·AI② Ingest·알림 액션에 인증 없이 접근할 수 있다. 예외는 HW 수신 `POST /api/v1/measurements/`로, 장치별 `Authorization: Bearer <토큰>`을 요구한다(3.1절). 사용자 토큰(`Token`)과 장치 토큰(`Bearer`)은 별개다. 외부 연동 전 사용자 권한과 AI 서비스 자격 증명의 적용이 필요하다.
+`me/logout`은 `IsAuthenticated`, 회원가입·로그인은 `AllowAny`다. 전역 기본 권한은 `IsAuthenticatedOrReadOnly`다.
+
+| 요청 | 권한 |
+| --- | --- |
+| 조회(`GET`·`HEAD`·`OPTIONS`) | 인증 없이 허용 |
+| 생성·수정·삭제, 알림 읽음·상태 변경, AI② v1 Ingest | 사용자 토큰 필요 (`Authorization: Token <토큰>`). 없으면 `401` |
+| HW 수신 `POST /api/v1/measurements/`, `/batch/` | 사용자 토큰이 아니라 장치 토큰(`Authorization: Bearer <토큰>`)으로 뷰에서 인증(3.1절) |
+
+익명 사용자가 읽기 전용 경로에 쓰기 요청을 보내면 권한 검사가 먼저 실패해 `405` 대신 `401`을 받는다. 조회 공개와 AI② 전용 서비스 자격 증명은 v2 Ingest 구현과 함께 다시 정한다.
 
 ## 5. Alert API와 처리 이력
 
 | 요청 | 동작 |
 | --- | --- |
-| `GET /api/v1/alerts/` | 최신 발생순. `bridge_id, status, risk_level, is_read`로 필터링. |
+| `GET /api/v1/alerts/` | 최신 발생순. `bridge_id, status, risk_level, is_read`로 필터링. `after_id`를 주면 그 id보다 큰 알림만 id 오름차순(새 알림만 이어 받기). 응답에 `bridge`(정수 PK)와 `bridge_id`(문자열). |
 | `GET /api/v1/alerts/{pk}/` | 정수 PK로 한 건 조회. |
 | `GET /api/v1/alerts/summary/` | 같은 필터를 적용한 `total_count, unread_count, unconfirmed_count, inspecting_count`. |
 | `POST /api/v1/alerts/{pk}/read/` | 첫 호출에 `is_read=true`와 `read_at` 기록. 재호출 시 기존 읽음 시각 유지. |
@@ -347,7 +356,9 @@ Authorization: Token <token>
 {"status":"INSPECTING","note":"모형 연결부와 센서 고정 상태 확인"}
 ```
 
-상태 허용값은 `UNCONFIRMED / CONFIRMED / INSPECTING / RESOLVED`다. 허용값 간 전이 순서는 강제되지 않는다. 같은 상태를 요청하면 이력을 추가하지 않고 현재 행을 반환한다. `RESOLVED`로 변경될 때 `resolved_at`을 저장하며, 이후 다른 상태로 이동할 때 이 시각은 유지된다. 상태 변경 요청에 유효 토큰을 보내면 사용자를, 익명 요청이면 `null`을 이력에 기록한다. 읽음 처리 자체는 상태 변경 이력을 추가하지 않는다.
+알림은 BE가 분석 결과로 만든다. API로 생성·수정·삭제할 수 없다(`POST /alerts/`, `PUT`, `PATCH`, `DELETE`는 `405`). 읽음·상태 변경 액션은 사용자 토큰이 필요하다(4절).
+
+상태 허용값은 `UNCONFIRMED / CONFIRMED / INSPECTING / RESOLVED`다. 허용값 간 전이 순서는 강제되지 않는다. 같은 상태를 요청하면 이력을 추가하지 않고 현재 행을 반환한다. `RESOLVED`로 변경될 때 `resolved_at`을 저장하며, 이후 다른 상태로 이동할 때 이 시각은 유지된다. 상태 변경 요청을 보낸 사용자를 이력의 `changed_by`에 기록한다. 읽음 처리 자체는 상태 변경 이력을 추가하지 않는다.
 
 ## 6. AI② → BE 계약
 
@@ -451,7 +462,9 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 
 ## 7. API 검증 현황
 
-`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-09 로컬 MySQL에서 58건 통과를 확인했다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
+`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 73건 통과를 확인했다.
+
+HW 연속 전송 시험은 `python manage.py check_measurements --bridge-id BRIDGE_DEV --minutes 30`으로 점검한다. 장치별로 `received_at` 순서에서 `uptime_ms` 간격이 기준 주기(중앙값)의 1.5배를 넘으면 누락, `uptime_ms`와 `received_at`이 같은 행이 2건 이상이면 중복, `uptime_ms`가 줄면 재부팅으로 센다. 저장 지연(`ingested_at - received_at`)의 최소·중앙·95%·최대를 함께 출력한다. `--device-id`, `--from/--to`, `--gap-ms`, `--show`를 지원한다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
 
 아래 표는 그 외 기존 API의 수동 재현 시나리오이며 자동 테스트는 없다.
 
@@ -488,7 +501,7 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 | 센서별 원시 데이터 | `sensor-measurements/` Batch 저장, event 중복 검증, 롤백, 기간 조회 | 원시 파형 계약 확정 시 사용 여부 결정 |
 | AI① | Window·이상 결과 모델과 API, 입력 JSON 보관 필드, Window–HW 계측 연결 | AI①은 HW 원시 파형을 CSV로 직접 받아 BE와 직접 연동하지 않음(PR #7 코멘트). 남은 BE 작업 없음 |
 | AI② | v1 계약 검증, 선택적 Window, 품질·근거·원본, 재전송 검사, 조회 필터 | #27 질문 회신, JSON 계약 v2 수신·저장·조회 구현(`demo` 분리 저장, `HELD`·`null` 보존) |
-| 인증·알림 | 토큰 흐름, 목록·요약·읽음·상태 변경·이력 | 서비스 권한, 위험도 정책 검증, RiskResult 기반 자동 Alert |
+| 인증·알림 | 토큰 흐름, 조회 공개·쓰기 인증, 알림 목록·`after_id`·요약·읽음·상태 변경·이력, 알림 생성·수정·삭제 API 차단 | AI② 서비스 자격 증명, 알림을 v2 이상 이벤트에 연결(`WARNING`·`DANGER`만 생성) |
 | 데이터 규모와 FE | 인덱스 및 조회 API | 실제 FE/디지털 트윈 연결 검증, 페이지네이션, 다운샘플링, 장기 보관 |
 
 개발 우선순위는 **MySQL에서 API 검증 → 외부 연동 권한과 식별자 확정 → ESP32·Window·AI①·AI②·FE 통합 → RiskScore/RiskLevel 검증과 자동 알림 → 부하 측정 기반 최적화** 순으로 제안한다. 고주파 계측은 초당 입력 건수, 배치 지연, 재전송률, 시계열 응답 크기를 측정한 뒤 삽입 방식·페이지 크기·시각화 샘플링·원본 보존 기간을 정한다. 전체 구현률은 파트별 실행 검증 기준이 확정된 뒤 계산한다.

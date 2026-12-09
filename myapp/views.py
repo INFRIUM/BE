@@ -732,8 +732,10 @@ class DeviceMeasurementViewSet(
     serializer_class = DeviceMeasurementSerializer
 
     # 장치 인증은 create에서 Bearer 토큰으로 직접 처리한다.
-    # 전역 TokenAuthentication(Authorization: Token ...)을 거치지 않는다.
+    # 전역 TokenAuthentication(Authorization: Token ...)과
+    # 전역 권한(쓰기 시 로그인 필요)을 거치지 않는다.
     authentication_classes = []
+    permission_classes = [AllowAny]
 
     DEFAULT_LIMIT = 500
     MAX_LIMIT = 5000
@@ -1547,8 +1549,15 @@ class AI2AnalysisResultViewSet(viewsets.ReadOnlyModelViewSet):
 
 # =========================================================
 # 위험 알림
+#
+# 알림은 BE가 분석 결과로 만든다. API로 생성·수정·삭제하지 않고
+# 조회와 읽음·처리 상태 변경 동작(read, read-all, status)만 연다.
 # =========================================================
-class AlertViewSet(viewsets.ModelViewSet):
+class AlertViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
+):
     queryset = (
         Alert.objects
         .select_related(
@@ -1602,8 +1611,23 @@ class AlertViewSet(viewsets.ModelViewSet):
                     is_read=False
                 )
 
+        # after_id: 이 id보다 큰 알림만 id 오름차순으로 (새 알림만 이어 받기)
+        after_id = _parse_int_param(
+            self.request,
+            "after_id",
+            default=None,
+            minimum=0,
+            maximum=2**63 - 1,
+        )
+
+        if after_id is not None:
+            return queryset.filter(
+                id__gt=after_id
+            ).order_by("id")
+
         return queryset.order_by(
-            "-occurred_at"
+            "-occurred_at",
+            "-id",
         )
 
     # =====================================================

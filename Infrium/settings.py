@@ -163,6 +163,11 @@ REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.TokenAuthentication",
     ],
+    # 조회(GET·HEAD·OPTIONS)는 공개, 생성·수정·삭제는 로그인 토큰 필요.
+    # HW 수신(/measurements/)은 뷰에서 장치 토큰으로 따로 인증한다.
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.IsAuthenticatedOrReadOnly",
+    ],
 }
 
 
