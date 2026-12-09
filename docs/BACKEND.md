@@ -387,7 +387,7 @@ Authorization: Token <token>
 
 이벤트 필드: 필수 `impact_event_id`(UUID), `bridge`, `ai1_model`, `ai1_model_version`, `impact_at`(시간대 포함), `risk_level`, 그리고 `risk_level`이 `HELD`가 아니면 `risk_score`(0–100 숫자). `HELD`이면 `risk_score`는 `null`이어야 한다. 그 밖의 `bridge_id`, `judged_at`, `graded_at`, `score_ratio`, `risk_level_ko`, `hold_code`, `hold_text`, `hold_reason`, `reason`, `ind_*`(숫자 또는 `null`, `indicators`에 저장)는 BE가 선택으로 받는다. 계약에서는 `bridge_id`, `judged_at`, `graded_at`, `risk_level_ko`, `hold_code`, `hold_text`, `reason`이 필수지만, 빠져도 저장하고 비워 둔다. 문자열 숫자와 boolean은 숫자로 받지 않는다.
 
-교량 식별: 실측은 `bridge_id` → 없으면 `AI2_BRIDGE_ID_MAP`(예: `BOX=BRIDGE_DEV`) → 둘 다 없거나 등록되지 않은 교량이면 `400 UNKNOWN_BRIDGE`. `demo: true`는 `bridge_id`와 관계없이 시연 전용 교량(`DEMO_BOX`, `DEMO_TRUSS`)에 저장하며 처음 받을 때 만든다.
+교량 식별: 실측은 `bridge_id` → 없으면 `AI2_BRIDGE_ID_MAP`(예: `TRUSS=BRIDGE_DEV`. 실측 시연은 트러스교만 하며 개발 교량 `BRIDGE_DEV`는 `STEEL_TRUSS`) → 둘 다 없거나 등록되지 않은 교량이면 `400 UNKNOWN_BRIDGE`. `demo: true`는 `bridge_id`와 관계없이 시연 전용 교량(`DEMO_BOX`, `DEMO_TRUSS`)에 저장하며 처음 받을 때 만든다.
 
 | 경우 | 응답 |
 | --- | --- |
