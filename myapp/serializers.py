@@ -1,7 +1,9 @@
 # myapp/serializers.py
 
 from rest_framework import serializers
+from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 
 from .models import (
     Bridge,
@@ -9,6 +11,8 @@ from .models import (
     Sensor,
     Experiment,
     Measurement,
+    Device,
+    DeviceMeasurement,
     AnalysisWindow,
     AnomalyResult,
     RiskResult,
@@ -179,6 +183,172 @@ class MeasurementSerializer(serializers.ModelSerializer):
     class Meta:
         model = Measurement
         fields = "__all__"
+
+
+# =========================================================
+# HW 구간 집계 계측값 조회
+#
+# 수신(POST)은 views.DeviceMeasurementViewSet.create에서
+# device_ingest.validate_ingest_payload로 검증한다.
+# =========================================================
+class DeviceMeasurementSerializer(serializers.ModelSerializer):
+    device_id = serializers.CharField(
+        source="device.device_id",
+        read_only=True,
+    )
+
+    bridge_id = serializers.CharField(
+        source="bridge.bridge_id",
+        read_only=True,
+    )
+
+    class Meta:
+        model = DeviceMeasurement
+        fields = [
+            "id",
+            "event_id",
+            "device_id",
+            "bridge_id",
+            "received_at",
+            "ingested_at",
+            "uptime_ms",
+            "x_g",
+            "y_g",
+            "z_g",
+            "temperature_c",
+            "temperature_valid",
+            "vibration_rms_g",
+            "delta_peak_g",
+            "sampling_hz",
+            "samples",
+            "clips",
+            "missed",
+        ]
+        read_only_fields = fields
+
+
+class DeviceMeasurementDetailSerializer(DeviceMeasurementSerializer):
+    class Meta(DeviceMeasurementSerializer.Meta):
+        fields = [
+            *DeviceMeasurementSerializer.Meta.fields,
+            "raw_payload",
+        ]
+        read_only_fields = fields
+
+
+# =========================================================
+# HW 장치와 연결 상태
+#
+# 디지털 트윈용: 마지막 수신 시각과 지연 여부를 함께 제공한다.
+# 토큰 해시는 노출하지 않는다.
+# =========================================================
+class DeviceSerializer(serializers.ModelSerializer):
+    bridge_id = serializers.CharField(
+        source="bridge.bridge_id",
+        read_only=True,
+    )
+
+    last_received_at = serializers.SerializerMethodField()
+    last_ingested_at = serializers.SerializerMethodField()
+    seconds_since_last_ingest = serializers.SerializerMethodField()
+    is_stale = serializers.SerializerMethodField()
+    latest_measurement = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Device
+        fields = [
+            "id",
+            "device_id",
+            "bridge",
+            "bridge_id",
+            "name",
+            "location",
+            "model_x",
+            "model_y",
+            "model_z",
+            "firmware_version",
+            "is_active",
+            "last_received_at",
+            "last_ingested_at",
+            "seconds_since_last_ingest",
+            "is_stale",
+            "latest_measurement",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+    def _latest(self, device):
+        cache = self.context.setdefault(
+            "_latest_measurements",
+            {},
+        )
+
+        if device.pk not in cache:
+            cache[device.pk] = (
+                device.measurements
+                .order_by("-ingested_at", "-id")
+                .first()
+            )
+
+        return cache[device.pk]
+
+    def _age_seconds(self, device):
+        latest = self._latest(device)
+
+        if latest is None:
+            return None
+
+        now = self.context.get("now") or timezone.now()
+
+        return round(
+            (now - latest.ingested_at).total_seconds(),
+            3,
+        )
+
+    def get_last_received_at(self, device):
+        latest = self._latest(device)
+
+        if latest is None:
+            return None
+
+        return serializers.DateTimeField().to_representation(
+            latest.received_at
+        )
+
+    def get_last_ingested_at(self, device):
+        latest = self._latest(device)
+
+        if latest is None:
+            return None
+
+        return serializers.DateTimeField().to_representation(
+            latest.ingested_at
+        )
+
+    def get_seconds_since_last_ingest(self, device):
+        return self._age_seconds(device)
+
+    def get_is_stale(self, device):
+        age = self._age_seconds(device)
+
+        if age is None:
+            return True
+
+        return age > self.context.get(
+            "stale_after_seconds",
+            settings.DEVICE_STALE_AFTER_SECONDS,
+        )
+
+    def get_latest_measurement(self, device):
+        latest = self._latest(device)
+
+        if latest is None:
+            return None
+
+        return DeviceMeasurementSerializer(
+            latest
+        ).data
 
 
 # =========================================================

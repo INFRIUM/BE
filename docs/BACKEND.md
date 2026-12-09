@@ -1,6 +1,6 @@
 # INFRIUM 백엔드 개발 명세
 
-이 문서는 [프로젝트 전체 개발 문서](INFRIUM.md)의 BE 구현을 상세히 설명한다. 확인 기준은 BE 작업 트리의 `a91bdc5` 구현이다. [이전 연동 준비 기록](../myapp/README.md)은 ACC 3축 저장과 AI② 읽기 API를 준비한 시점의 자료다. 현재 코드에는 AI② Ingest와 조회 라우터가 모두 등록되어 있으며, AI①·AI②로 요청을 보내는 자동 분석 클라이언트는 후속 범위다.
+이 문서는 [프로젝트 전체 개발 문서](INFRIUM.md)의 BE 구현을 상세히 설명한다. 확인 기준은 BE 작업 트리의 `a91bdc5` 구현에 HW 수신 계약(마이그레이션 `0007`)을 더한 상태다. HW 수신은 HW 담당이 작성한 「INFREUM HW–BE 통신 연동 명세서」 v0.1(2026-12-09)을 따른다. [이전 연동 준비 기록](../myapp/README.md)은 ACC 3축 저장과 AI② 읽기 API를 준비한 시점의 자료다. 현재 코드에는 AI② Ingest와 조회 라우터가 모두 등록되어 있으며, AI①·AI②로 요청을 보내는 자동 분석 클라이언트는 후속 범위다.
 
 ## 1. 처리 구조와 개발 환경
 
@@ -27,10 +27,12 @@ BE/
 └── myapp/
     ├── models.py          # 교량부터 분석·알림·로그까지의 DB 모델
     ├── serializers.py     # CRUD, 인증, AI② 계약 검증
-    ├── views.py           # 배치·필터·상태 변경·AI② 저장
+    ├── views.py           # HW 수신·배치·필터·상태 변경·AI② 저장
+    ├── device_ingest.py   # HW 수신 본문 검증, 장치 토큰 해시
     ├── urls.py            # DefaultRouter, 인증 라우트
-    ├── migrations/        # 0001–0006 스키마 이력
-    └── tests.py           # 현재 테스트 케이스 없음
+    ├── management/commands/register_device.py  # 장치 등록·토큰 발급
+    ├── migrations/        # 0001–0007 스키마 이력
+    └── tests.py           # HW 수신·조회·장치 상태·등록 명령 테스트
 ```
 
 개발 DB와 접속 사용자를 준비하고 `.env.example`을 `.env`로 복사해 실제 값을 채운 뒤 BE 디렉터리에서 실행한다.
@@ -44,7 +46,7 @@ python manage.py showmigrations myapp authtoken
 python manage.py runserver
 ```
 
-`0001`은 초기 모델, `0002`는 PK 필드 설정, `0003`은 ACC 3축 추가와 단일 계측값 필드 변경, `0004`는 분석 입력 JSON과 AI② 결과 모델, `0005`는 알림 읽음 필드, `0006`은 AI② 수신 계약에 대응하는 확장이다. 마이그레이션 파일의 존재와 특정 DB에 적용된 상태는 각각 확인한다.
+`0001`은 초기 모델, `0002`는 PK 필드 설정, `0003`은 ACC 3축 추가와 단일 계측값 필드 변경, `0004`는 분석 입력 JSON과 AI② 결과 모델, `0005`는 알림 읽음 필드, `0006`은 AI② 수신 계약에 대응하는 확장, `0007`은 HW 장치(`Device`)와 구간 집계 계측(`DeviceMeasurement`) 및 Window 연결이다. 마이그레이션 파일의 존재와 특정 DB에 적용된 상태는 각각 확인한다.
 
 ## 2. DB 설계와 ERD
 
@@ -59,9 +61,13 @@ erDiagram
     BRIDGE ||--o{ MEASUREMENT : collects
     SENSOR ||--o{ MEASUREMENT : measures
     EXPERIMENT o|--o{ MEASUREMENT : contextualizes
+    BRIDGE ||--o{ DEVICE : installs
+    DEVICE ||--o{ DEVICE_MEASUREMENT : sends
+    BRIDGE ||--o{ DEVICE_MEASUREMENT : collects
     BRIDGE ||--o{ ANALYSIS_WINDOW : scopes
     EXPERIMENT o|--o{ ANALYSIS_WINDOW : contextualizes
     ANALYSIS_WINDOW }o--o{ MEASUREMENT : groups
+    ANALYSIS_WINDOW }o--o{ DEVICE_MEASUREMENT : groups
     ANALYSIS_WINDOW ||--o{ ANOMALY_RESULT : yields
     SENSOR ||--o{ ANOMALY_RESULT : identifies
     ANALYSIS_WINDOW o|--o{ AI2_ANALYSIS_RESULT : matches
@@ -95,6 +101,8 @@ erDiagram
 
 ### 2.5 Measurement · `measurements`
 
+센서별 원시 샘플 모델이다. API 경로는 `/api/v1/sensor-measurements/`로 이동했다(3.4절). 현재 HW는 원시 파형을 보내지 않으므로 HW 실측은 2.6절 `DeviceMeasurement`에 저장된다.
+
 | 필드 | 형식과 목적 |
 | --- | --- |
 | `event_id` | 문자열 최대 100자. 전역 고유 계측 식별자. |
@@ -108,37 +116,144 @@ erDiagram
 
 교량·센서·실험 각각을 `measured_at`과 조합한 복합 인덱스가 있다. 모델 기본 정렬은 시각·순번 오름차순이고 조회 View는 최신값을 우선한다. Batch는 세 축을 각각 전달하며 센서 유형별로 모든 축의 존재를 강제하는 검증은 후속이다.
 
-### 2.6 AnalysisWindow · `analysis_windows`
+### 2.6 Device · `devices`, DeviceMeasurement · `device_measurements`
 
-`window_id`(최대 100자, 전역 고유), `bridge`, 선택적 `experiment`, `start_at / end_at`, 다대다 `measurements`, `created_at`을 저장한다. 계측 샘플과 시간 범위를 함께 남겨 모델 결과의 출처를 추적한다. `schema_version`, 선택적 JSON `ai1_payload`와 `ai2_request_payload`는 분석 간 계약과 전송 데이터를 기록할 수 있는 필드다. `(bridge, end_at)` 복합 인덱스가 있으며 자동 Window 생성·갱신 작업은 후속이다.
+`Device`는 HW 장치(ESP32) 등록 정보다. `device_id`(ESP32 Wi-Fi MAC, 대문자로 저장, 전역 고유), `bridge`(PROTECT), `name`, `location`, 3D 좌표 `model_x/y/z`, `firmware_version`, `is_active`를 가진다. `token_hash`는 Pi4 수신용 장치 토큰의 SHA-256이며 토큰 원문은 저장하지 않는다. 등록과 토큰 발급은 관리 명령으로만 한다(3.1절).
 
-### 2.7 AnomalyResult · `anomaly_results`
+`DeviceMeasurement`는 ESP32가 약 1초 구간을 집계한 값 1건이다. 필드명과 단위는 HW 계약을 그대로 유지한다.
+
+| 필드 | 형식과 목적 |
+| --- | --- |
+| `id` | BigAutoField. AI① 증분 수집 커서(`after_id`)로 사용. |
+| `event_id` | 선택 UUID, 전역 고유(NULL 다수 허용). Pi4 → BE 재전송 중복 방지. |
+| `device`, `bridge` | 토큰으로 확인된 장치와 그 장치의 등록 교량(PROTECT). |
+| `received_at` | Pi4 수신 시각(UTC). 계측 시각이 아니다. |
+| `ingested_at` | Django 저장 시각. |
+| `uptime_ms` | BigInteger. ESP32 부팅 후 경과 ms, 32비트 순환 가능. |
+| `x_g`, `y_g`, `z_g` | 구간 평균 가속도(g), 중력 성분 포함. |
+| `temperature_c`, `temperature_valid` | DS18B20 최근 온도(°C). 실패 시 `null`/`false`이며 0으로 치환하지 않는다. |
+| `vibration_rms_g`, `delta_peak_g` | 구간 3축 합성 RMS와 연속 샘플 간 최대 변화량(g). |
+| `sampling_hz`, `samples`, `clips`, `missed` | 실제 샘플링 속도와 품질 지표. |
+| `raw_payload` | 수신 JSON 원본. 계약 밖 추가 키도 보존. |
+| `payload_hash` | 정렬된 키 JSON의 SHA-256. 재전송 본문 비교용. |
+
+`(device, received_at)`, `(bridge, received_at)` 인덱스가 있다. 측정값은 API로 수정·삭제하지 않는다. 원시 200Hz 파형은 HW가 전송하지 않으므로 이 데이터로 복원할 수 없다.
+
+### 2.7 AnalysisWindow · `analysis_windows`
+
+`window_id`(최대 100자, 전역 고유), `bridge`, 선택적 `experiment`, `start_at / end_at`, 다대다 `measurements`와 `device_measurements`, `created_at`을 저장한다. AI①은 분석에 사용한 `DeviceMeasurement` id 목록을 `device_measurements`로 연결할 수 있다. 계측 샘플과 시간 범위를 함께 남겨 모델 결과의 출처를 추적한다. `schema_version`, 선택적 JSON `ai1_payload`와 `ai2_request_payload`는 분석 간 계약과 전송 데이터를 기록할 수 있는 필드다. `(bridge, end_at)` 복합 인덱스가 있으며 자동 Window 생성·갱신 작업은 후속이다.
+
+### 2.8 AnomalyResult · `anomaly_results`
 
 `window`, `sensor`, `anomaly_score`, `anomaly_label`(`NORMAL / ANOMALY / PENDING`), `model_version`, `analyzed_at`을 저장한다. `(window, sensor, model_version)` 고유 제약으로 동일 Window와 센서에 대해 모델 버전별 결과를 구분한다. 센서·분석 시각과 Window를 인덱싱한다. 모델 추론은 AI①의 책임이다.
 
-### 2.8 AI2AnalysisResult · `ai2_analysis_results`
+### 2.9 AI2AnalysisResult · `ai2_analysis_results`
 
 모델 분류와 수신 이력을 관리한다. `window`는 nullable FK이고, `source_window_id`, `source_timestamp`, `event_time`, `experiment_id`(문자열), `bridge_type`, `schema_version`, `message_id`로 원본 식별을 유지한다. `damage_class`, `damage_probabilities`, `risk_score`, `risk_level`, `risk_status`가 결과를 표현한다. `data_quality`, `evidence`, `processing_status`, `duplicate`, `out_of_order`, `ai1_status`는 해석에 필요한 품질과 처리 맥락이다. `ai2_received_at`과 `backend_received_at`으로 양측 수신 시각을 구분하고 `analyzed_at`은 ORM 생성 시각을 기록한다. `raw_payload`는 수신 JSON 전체다. 기존 `model_version`과 `raw_response`는 모델에 남아 있으며 Ingest가 채우는 계약 필드는 아니다.
 
-### 2.9 RiskResult · `risk_results`
+### 2.10 RiskResult · `risk_results`
 
 검증된 위험 정책을 적용할 때 사용할 모델이다. `bridge`, `window`, 필수 `risk_score`(0–100, 검증기와 DB 체크 제약), 필수 `risk_level`(`NORMAL / CAUTION / WARNING / DANGER`), `model_version`, `analyzed_at`을 가진다. `contributing_sensors`와 `suspected_components`는 다대다 관계다. `(window, model_version)`이 고유하며 교량·분석 시각과 위험 등급을 인덱싱한다. 현재 CRUD를 통해 관리 가능하며 AI② Ingest에서 이 모델을 생성하는 경로는 후속이다.
 
-### 2.10 Alert · `alerts`
+### 2.11 Alert · `alerts`
 
 `alert_id`는 공개 UUID이며 별도 정수 PK가 있다. `bridge`, `risk_result`(필수 OneToOne), `risk_level`, `recommendation`, `status`, `occurred_at`, `resolved_at`, `is_read`, `read_at`을 저장한다. 위험 결과 하나에 최대 하나의 알림을 연결할 수 있다. 읽음은 현재 Alert 자체에 기록되는 공용 상태다. `(bridge, occurred_at)`, `(risk_level, status)`로 인덱싱한다.
 
-### 2.11 AlertStatusHistory · `alert_status_history`
+### 2.12 AlertStatusHistory · `alert_status_history`
 
 `alert`, `from_status`, `to_status`, nullable `changed_by`, `changed_at`, `note`로 실제 상태 변경을 기록한다. 알림 상태 수정과 이력 추가는 한 트랜잭션에서 처리하며 목록을 변경 시각 최신순으로 조회한다.
 
-### 2.12 OperationLog · `operation_logs`
+### 2.13 OperationLog · `operation_logs`
 
 `level`(`INFO / WARNING / ERROR`), `source`, `target_id`, `error_code`, `message`, `retry_result`, `occurred_at`을 저장한다. 운영 이벤트 기록용 모델과 CRUD가 있다. 각 계측 및 AI 오류를 자동으로 이 테이블에 저장하는 코드 경로는 확인되지 않았다.
 
 ## 3. Measurement API
 
-### 3.1 Batch · `POST /api/v1/measurements/batch/`
+```mermaid
+flowchart LR
+    ESP["ESP32 · MPU-6050 / DS18B20"] -->|"약 1초 집계"| PI["Pi4 엣지"]
+    PI -->|"POST /measurements/ · Bearer"| BE["BE · DeviceMeasurement"]
+    BE -->|"GET /measurements/?after_id="| A1["AI①"]
+    A1 -->|"POST /analysis-windows/ · device_measurements"| BE
+    A1 --> A2["AI②"]
+    A2 -->|"POST /ai2-analysis-results/ingest/"| BE
+    BE -->|"GET /measurements/ · /devices/ · /ai2-analysis-results/"| FE["FE · 대시보드 / DT"]
+```
+
+AI①이 BE에서 가져가는 방식(pull)은 현재 구현 기준이다. BE가 AI①을 호출하는 push 방식과 Window 생성 책임은 AI 담당과 확정한다.
+
+### 3.1 HW 수신 · `POST /api/v1/measurements/`
+
+장치 등록과 토큰 발급은 BE 담당이 BE 디렉터리에서 실행한다. 등록할 교량은 먼저 `POST /api/v1/bridges/`로 만든다. 토큰은 발급 시 한 번만 출력되며 DB에는 해시만 남는다. HW 담당에게는 비공개 채널로 전달한다.
+
+```powershell
+python manage.py register_device --device-id 20:E7:C8:65:D8:FC --bridge-id BRIDGE_DEV
+python manage.py register_device --device-id 20:E7:C8:65:D8:FC --issue-token   # 재발급(기존 토큰 무효)
+python manage.py register_device --device-id 20:E7:C8:65:D8:FC --deactivate    # 수신 중지
+```
+
+```http
+POST /api/v1/measurements/
+Authorization: Bearer <장치 토큰>
+Content-Type: application/json
+```
+
+```json
+{
+  "event_id": "8f14e45f-ceea-4e7a-9c3b-0d6b1f2a1c11",
+  "received_at": "2026-12-09T09:44:01.746882+00:00",
+  "measurement": {
+    "device_id": "20:E7:C8:65:D8:FC",
+    "bridge_id": "BRIDGE_DEV",
+    "uptime_ms": 57396,
+    "x_g": -0.527299,
+    "y_g": 0.321051,
+    "z_g": 0.767257,
+    "temperature_c": 19.188,
+    "temperature_valid": true,
+    "vibration_rms_g": 0.003589,
+    "delta_peak_g": 0.011768,
+    "sampling_hz": 195.15,
+    "samples": 201,
+    "clips": 0,
+    "missed": 5
+  }
+}
+```
+
+`event_id`는 선택이다(HW v0.1에 없음). `received_at`은 시간대를 포함해야 한다. `measurement`의 14개 키는 모두 필수이며 `temperature_c`만 `null`을 허용한다. 숫자는 JSON 숫자형이고 유한해야 하며 문자열과 boolean은 숫자로 받지 않는다. 정수 필드는 정수만 받는다. `uptime_ms`는 0–2³²−1, `vibration_rms_g`·`delta_peak_g`는 0 이상, `sampling_hz`는 양수, `samples`는 1 이상, `clips`는 0 이상 `samples` 이하, `missed`는 0 이상이다. `temperature_c`는 −55–125이고, `temperature_valid=false`이면 `null`, `true`이면 숫자여야 한다. 계약 밖 추가 키는 거절하지 않고 `raw_payload`에 보존한다.
+
+| HTTP | `code` | 조건 |
+| --- | --- | --- |
+| `201` | – | 신규 저장. `{"status":"received","measurement_id":123}` |
+| `200` | – | 같은 `event_id`와 같은 본문 재전송. 행을 추가하지 않고 기존 id와 `"duplicate": true` 반환 |
+| `400` | `INVALID_JSON` | JSON 해석 실패 (`NaN`, `Infinity` 포함) |
+| `400` | `INVALID_PAYLOAD` | 필드 검증 실패. `errors`에 `measurement.x_g` 형식의 키별 사유 |
+| `401` | `UNAUTHORIZED` / `INVALID_TOKEN` | Bearer 헤더 없음 / 등록되지 않은 토큰. `WWW-Authenticate: Bearer` |
+| `403` | `DEVICE_INACTIVE` | 비활성 장치 |
+| `403` | `DEVICE_MISMATCH` / `BRIDGE_MISMATCH` | 토큰의 장치와 `device_id`(대소문자 무시) 불일치 / 장치 등록 교량과 `bridge_id` 불일치 |
+| `409` | `EVENT_CONFLICT` | 같은 `event_id`에 다른 본문 |
+
+오류 본문은 `{"status":"error","code":"...","detail":"...","errors":{...}}`이며 `errors`는 검증 실패에만 있다. 저장은 트랜잭션 완료 후 응답한다. 같은 `event_id`가 동시에 들어와 고유 제약에 걸리면 먼저 저장된 행 기준으로 `200` 또는 `409`를 반환한다. `event_id`가 없는 요청은 재전송을 구분할 수 없어 매번 저장된다. 본문 비교는 정렬된 키 JSON의 해시로 하므로 키 순서와 공백 차이는 같은 본문으로 본다. 이 엔드포인트는 전역 `TokenAuthentication`을 사용하지 않는다.
+
+### 3.2 HW 계측 조회 · `GET /api/v1/measurements/`
+
+```http
+GET /api/v1/measurements/?bridge_id=BRIDGE_DEV&device_id=20:E7:C8:65:D8:FC&from=2026-12-09T09:00:00Z&to=2026-12-09T10:00:00Z&limit=500
+GET /api/v1/measurements/?after_id=1200&limit=1000
+```
+
+필터는 모두 선택이고 AND로 결합된다. `from/to`는 `received_at`의 포함 경계이며, 오프셋이 없으면 UTC로 해석한다. `after_id`를 주면 그 id보다 큰 행을 id 오름차순으로, 없으면 `-received_at, -id` 순서로 반환한다. `limit`은 기본 500, 최대 5000이다. 목록 응답은 배열이며 각 항목은 `id`, `event_id`, `device_id`, `bridge_id`, `received_at`, `ingested_at`, 그리고 HW 필드 12개다. `GET /api/v1/measurements/{id}/`는 `raw_payload`를 추가로 반환한다. PUT·PATCH·DELETE는 `405`다. 조회는 인증을 요구하지 않는다.
+
+### 3.3 장치 연결 상태 · `GET /api/v1/devices/`
+
+`?bridge_id=`, `?stale_after=<초>`(기본 `DEVICE_STALE_AFTER_SECONDS`=10)를 받는다. 장치 등록 정보와 함께 `last_received_at`, `last_ingested_at`, `seconds_since_last_ingest`, `is_stale`, `latest_measurement`를 반환한다. 수신 이력이 없거나 마지막 저장 후 기준 시간이 지나면 `is_stale=true`다. 이는 통신 상태이며 구조 이상과 구분한다. 토큰 해시는 노출하지 않으며 쓰기 메서드는 `405`다.
+
+### 3.4 센서별 원시 계측 · `/api/v1/sensor-measurements/`
+
+기존 `/api/v1/measurements/`와 `/api/v1/measurements/batch/`가 이 경로로 이동했다. 요청과 응답 형식은 아래와 같고 변경되지 않았다. 원시 파형 계약이 정해지면 사용한다.
+
+#### Batch · `POST /api/v1/sensor-measurements/batch/`
 
 ```json
 {
@@ -169,13 +284,13 @@ erDiagram
 
 이 API의 중복 정책은 전체 배치 거절이다. 사전 중복 검사와 저장 사이에 동시 요청이 들어오면 DB 고유 제약이 중복 저장을 막는다. 그때의 무결성 오류를 명시적으로 API 오류로 변환하는 로직은 후속이다. 현재 `many=True` 저장과 전체 행 반환 방식이므로, 큰 배치의 처리량과 응답 크기는 부하 테스트에서 확인한다.
 
-### 3.2 조회 · `GET /api/v1/measurements/`
+#### 조회 · `GET /api/v1/sensor-measurements/`
 
 ```http
-GET /api/v1/measurements/?bridge_id=BRIDGE-01&sensor_id=ACC-01&from=2026-11-12T00:00:00Z&to=2026-11-12T01:00:00Z
+GET /api/v1/sensor-measurements/?bridge_id=BRIDGE-01&sensor_id=ACC-01&from=2026-11-12T00:00:00Z&to=2026-11-12T01:00:00Z
 ```
 
-필터는 모두 선택이며 함께 보내면 AND로 결합된다. `from`과 `to`는 측정 시각의 포함 경계다. 형식이 올바르지 않으면 `400`이며 오프셋이 없는 값은 서버 기본 시간대(UTC)로 해석한다. `-measured_at, -sequence` 순서의 목록을 반환한다. 응답의 FK `bridge/sensor/experiment`와 조회 편의를 위해 추가한 문자열 `bridge_id/sensor_id/sensor_type`을 구분한다. 단건 조회는 `GET /api/v1/measurements/{pk}/`다. 일반 CRUD 쓰기도 노출되므로 배치의 교량·활성 센서 검증이 전체 쓰기 경로의 공통 제약으로 적용되는 것은 아니다.
+필터는 모두 선택이며 함께 보내면 AND로 결합된다. `from`과 `to`는 측정 시각의 포함 경계다. 형식이 올바르지 않으면 `400`이며 오프셋이 없는 값은 서버 기본 시간대(UTC)로 해석한다. `-measured_at, -sequence` 순서의 목록을 반환한다. 응답의 FK `bridge/sensor/experiment`와 조회 편의를 위해 추가한 문자열 `bridge_id/sensor_id/sensor_type`을 구분한다. 단건 조회는 `GET /api/v1/sensor-measurements/{pk}/`다. 일반 CRUD 쓰기도 노출되므로 배치의 교량·활성 센서 검증이 전체 쓰기 경로의 공통 제약으로 적용되는 것은 아니다.
 
 ## 4. 인증 API와 권한
 
@@ -190,7 +305,7 @@ GET /api/v1/measurements/?bridge_id=BRIDGE-01&sensor_id=ACC-01&from=2026-11-12T0
 Authorization: Token <token>
 ```
 
-`me/logout`은 `IsAuthenticated`, 회원가입·로그인은 `AllowAny`다. 전역 설정의 TokenAuthentication은 전달된 토큰을 해석한다. 전역 기본 권한 및 데이터 ViewSet별 인증 강제 설정은 없으므로 데이터 CRUD·Ingest·알림 액션에 인증 없이 접근할 수 있다. 외부 연동 전 사용자 권한과 장치·AI 서비스 자격 증명의 적용이 필요하다.
+`me/logout`은 `IsAuthenticated`, 회원가입·로그인은 `AllowAny`다. 전역 설정의 TokenAuthentication은 전달된 토큰을 해석한다. 전역 기본 권한 및 데이터 ViewSet별 인증 강제 설정은 없으므로 데이터 CRUD·AI② Ingest·알림 액션에 인증 없이 접근할 수 있다. 예외는 HW 수신 `POST /api/v1/measurements/`로, 장치별 `Authorization: Bearer <토큰>`을 요구한다(3.1절). 사용자 토큰(`Token`)과 장치 토큰(`Bearer`)은 별개다. 외부 연동 전 사용자 권한과 AI 서비스 자격 증명의 적용이 필요하다.
 
 ## 5. Alert API와 처리 이력
 
@@ -301,14 +416,18 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 | 리소스 | 제공 기능 |
 | --- | --- |
 | `bridges/`, `components/`, `sensors/`, `experiments/` | 교량·부재·센서·실험 관리 |
-| `measurements/`, `analysis-windows/`, `anomaly-results/` | 계측·분석 구간·AI① 결과 관리 |
+| `measurements/` | HW 수신(POST, Bearer)과 목록/단건 읽기. 수정·삭제 없음 |
+| `devices/` | 장치 목록/단건 읽기와 연결 상태 |
+| `sensor-measurements/`, `analysis-windows/`, `anomaly-results/` | 센서별 원시 계측·분석 구간·AI① 결과 관리 |
 | `risk-results/`, `alerts/`, `operation-logs/` | 위험 결과·알림·운영 로그 관리 |
 | `ai2-analysis-results/` | 목록/단건 읽기와 별도 Ingest |
 | `alert-histories/` | 상태 변경 이력 목록/단건 읽기 |
 
 ## 7. API 검증 현황
 
-이전 README에는 ACC 3축을 배치로 전송한 뒤 조회에서 확인하는 수동 절차와 Django 검사 명령이 남아 있다. 저장소에는 Postman 실행 결과, 테스트용 응답 기록 또는 자동 테스트 케이스가 없다. 이 문서는 모델·마이그레이션·라우트·Serializer·View 정적 검토 기준이며, MySQL에 연결해 실행 검증하지 않았다. 다음 표는 통합 시 확인할 수동 재현 시나리오다.
+`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 정상 저장과 필드 보존, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-09 로컬 MySQL에서 45건 통과를 확인했다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
+
+아래 표는 그 외 기존 API의 수동 재현 시나리오이며 자동 테스트는 없다.
 
 | 시나리오 | 확인 항목 |
 | --- | --- |
@@ -332,15 +451,16 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 | Commit | 변경 목적별로 나누고 기존 타입 및 이슈 번호 형식을 따른다. 스키마 변경에는 필요한 migration을 함께 커밋한다. |
 | PR | 기본 대상은 `develop`. API 예시, 테스트 결과, DB 변경과 적용 절차, HW·AI·FE 영향 범위를 적는다. |
 
-`.env` 키는 `DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`다. `.gitignore`가 `.env`와 `.env.*`를 제외하고 예시 파일을 허용한다. 현 설정은 `DEBUG` 기본값이 참이고 CORS 전체 허용이며, `ALLOWED_HOSTS`에 localhost 및 `.ngrok-free.dev`를 포함한다. 외부 연결 전 실제 비밀값은 환경 변수로 주입하고, DEBUG·호스트·CORS·API 권한을 배포 환경에 맞춰 제한하며 토큰·DB 비밀번호를 PR과 요청 기록에 포함하지 않는다.
+`.env` 키는 `DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, 선택 키 `DEVICE_STALE_AFTER_SECONDS`(기본 10)다. 장치 토큰은 `.env`가 아니라 DB에 해시로 저장되며 원문은 발급 시 한 번만 출력된다. `.gitignore`가 `.env`와 `.env.*`를 제외하고 예시 파일을 허용한다. 현 설정은 `DEBUG` 기본값이 참이고 CORS 전체 허용이며, `ALLOWED_HOSTS`에 localhost 및 `.ngrok-free.dev`를 포함한다. 외부 연결 전 실제 비밀값은 환경 변수로 주입하고, DEBUG·호스트·CORS·API 권한을 배포 환경에 맞춰 제한하며 토큰·DB 비밀번호를 PR과 요청 기록에 포함하지 않는다.
 
 ## 9. 개발 현황과 후속 작업
 
 | 영역 | 코드로 확인한 범위 | 남은 작업 |
 | --- | --- | --- |
 | 저장 기반 | 12개 업무 모델, MySQL 연결 설정, 마이그레이션, CRUD | 개발 MySQL 적용 및 런타임 확인 |
-| 원시 데이터 | Batch 저장, event 중복 검증, 롤백, 기간 조회 | 실제 ESP32 연동, 동시 중복 오류 응답, 배치 크기 제한 |
-| AI① | Window·이상 결과 모델과 API, 입력 JSON 보관 필드 | Window 자동 생성과 분석 서비스 연동, AI② 자동 호출 |
+| HW 수신 | 장치 등록·Bearer 토큰, 14개 필드 검증, `event_id` 재전송 200/409, 원본 보존, 조회·`after_id`, 장치 연결 상태, 자동 테스트 | Pi4 송신 모듈과 종단 시험, `event_id` 필수화 시점, 요청 제한(429), 장치 설치 이력, HTTPS 운영 주소 |
+| 센서별 원시 데이터 | `sensor-measurements/` Batch 저장, event 중복 검증, 롤백, 기간 조회 | 원시 파형 계약 확정 시 사용 여부 결정 |
+| AI① | Window·이상 결과 모델과 API, 입력 JSON 보관 필드, Window–HW 계측 연결 | HW 집계값과 학습 특징의 호환성 확인, pull/push 방식과 Window 생성 책임 확정, AI② 자동 호출 |
 | AI② | 계약 검증, 선택적 Window, 품질·근거·원본, 재전송 검사, 조회 필터 | 자동 전송, 동시 재시도, 미매칭 결과 재연결 정책 |
 | 인증·알림 | 토큰 흐름, 목록·요약·읽음·상태 변경·이력 | 서비스 권한, 위험도 정책 검증, RiskResult 기반 자동 Alert |
 | 데이터 규모와 FE | 인덱스 및 조회 API | 실제 FE/디지털 트윈 연결 검증, 페이지네이션, 다운샘플링, 장기 보관 |

@@ -16,6 +16,8 @@ from .views import (
     SensorViewSet,
     ExperimentViewSet,
     MeasurementViewSet,
+    DeviceMeasurementViewSet,
+    DeviceViewSet,
     AnalysisWindowViewSet,
     AnomalyResultViewSet,
     RiskResultViewSet,
@@ -35,7 +37,13 @@ router.register(r"bridges", BridgeViewSet)
 router.register(r"components", ComponentViewSet)
 router.register(r"sensors", SensorViewSet)
 router.register(r"experiments", ExperimentViewSet)
-router.register(r"measurements", MeasurementViewSet)
+
+# HW(Pi4) 구간 집계 계측 수신·조회
+router.register(r"measurements", DeviceMeasurementViewSet)
+router.register(r"devices", DeviceViewSet)
+
+# 센서별 원시 계측 (기존 /measurements/ 및 /measurements/batch/)
+router.register(r"sensor-measurements", MeasurementViewSet)
 router.register(r"analysis-windows", AnalysisWindowViewSet)
 router.register(r"anomaly-results", AnomalyResultViewSet)
 router.register(r"risk-results", RiskResultViewSet)

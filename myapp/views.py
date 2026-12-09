@@ -1,12 +1,13 @@
 # myapp/views.py
 
-from django.db import transaction
+from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.contrib.auth import authenticate
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from rest_framework.exceptions import ValidationError
-from rest_framework import status, viewsets, generics
+from rest_framework.exceptions import ParseError, ValidationError
+from rest_framework import mixins, status, viewsets, generics
 from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -19,6 +20,8 @@ from .models import (
     Sensor,
     Experiment,
     Measurement,
+    Device,
+    DeviceMeasurement,
     AnalysisWindow,
     AnomalyResult,
     RiskResult,
@@ -29,12 +32,22 @@ from .models import (
     OperationLog,
 )
 
+from .device_ingest import (
+    extract_bearer_token,
+    hash_device_token,
+    hash_payload,
+    validate_ingest_payload,
+)
+
 from .serializers import (
     BridgeSerializer,
     ComponentSerializer,
     SensorSerializer,
     ExperimentSerializer,
     MeasurementSerializer,
+    DeviceSerializer,
+    DeviceMeasurementSerializer,
+    DeviceMeasurementDetailSerializer,
     AnalysisWindowSerializer,
     AnomalyResultSerializer,
     RiskResultSerializer,
@@ -618,6 +631,424 @@ class MeasurementViewSet(viewsets.ModelViewSet):
             },
             status=status.HTTP_201_CREATED,
         )
+
+
+# =========================================================
+# 조회 Query Parameter 공통 처리
+# =========================================================
+def _parse_datetime_param(request, name):
+    value = request.query_params.get(name)
+
+    if not value:
+        return None
+
+    try:
+        parsed = parse_datetime(value)
+
+    except ValueError:
+        parsed = None
+
+    if parsed is None:
+        raise ValidationError({
+            name: "올바른 ISO 8601 날짜/시간 형식을 입력하세요."
+        })
+
+    if timezone.is_naive(parsed):
+        parsed = timezone.make_aware(parsed)
+
+    return parsed
+
+
+def _parse_int_param(request, name, default, minimum, maximum):
+    value = request.query_params.get(name)
+
+    if value in (None, ""):
+        return default
+
+    try:
+        parsed = int(value)
+
+    except ValueError:
+        raise ValidationError({
+            name: "정수를 입력하세요."
+        })
+
+    if not minimum <= parsed <= maximum:
+        raise ValidationError({
+            name: f"{minimum} 이상 {maximum} 이하로 입력하세요."
+        })
+
+    return parsed
+
+
+# =========================================================
+# HW 수신 오류 응답
+#
+# INFREUM HW-BE 통신 연동 명세 v0.1 6절 형식
+# {"status":"error","code":"...","detail":"..."}
+# =========================================================
+def _ingest_error(http_status, code, detail, errors=None, headers=None):
+    body = {
+        "status": "error",
+        "code": code,
+        "detail": detail,
+    }
+
+    if errors:
+        body["errors"] = errors
+
+    return Response(
+        body,
+        status=http_status,
+        headers=headers,
+    )
+
+
+# =========================================================
+# HW 구간 집계 계측값
+#
+# POST /api/v1/measurements/        Pi4 → BE 수신 (장치 Bearer 토큰)
+# GET  /api/v1/measurements/        FE·AI① 조회
+# GET  /api/v1/measurements/{id}/   단건 조회 (raw_payload 포함)
+#
+# 측정값은 수정·삭제하지 않는다.
+# =========================================================
+class DeviceMeasurementViewSet(
+    mixins.CreateModelMixin,
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
+):
+    queryset = (
+        DeviceMeasurement.objects
+        .select_related(
+            "device",
+            "bridge",
+        )
+        .all()
+    )
+
+    serializer_class = DeviceMeasurementSerializer
+
+    # 장치 인증은 create에서 Bearer 토큰으로 직접 처리한다.
+    # 전역 TokenAuthentication(Authorization: Token ...)을 거치지 않는다.
+    authentication_classes = []
+
+    DEFAULT_LIMIT = 500
+    MAX_LIMIT = 5000
+
+    def get_serializer_class(self):
+        if self.action == "retrieve":
+            return DeviceMeasurementDetailSerializer
+
+        return DeviceMeasurementSerializer
+
+    # =====================================================
+    # GET /api/v1/measurements/
+    #
+    # Query Parameter (모두 선택, AND 결합)
+    # - bridge_id, device_id
+    # - from, to : received_at 포함 경계 (ISO 8601)
+    # - after_id : 이 id보다 큰 행만, id 오름차순 (AI① 증분 수집)
+    # - limit    : 기본 500, 최대 5000
+    #
+    # after_id가 없으면 최신 수신값부터 반환한다.
+    # =====================================================
+    def get_queryset(self):
+
+        queryset = super().get_queryset()
+
+        if self.action != "list":
+            return queryset
+
+        params = self.request.query_params
+
+        bridge_id = params.get("bridge_id")
+        device_id = params.get("device_id")
+
+        if bridge_id:
+            queryset = queryset.filter(
+                bridge__bridge_id=bridge_id
+            )
+
+        if device_id:
+            queryset = queryset.filter(
+                device__device_id__iexact=device_id
+            )
+
+        from_time = _parse_datetime_param(
+            self.request,
+            "from",
+        )
+
+        to_time = _parse_datetime_param(
+            self.request,
+            "to",
+        )
+
+        if from_time:
+            queryset = queryset.filter(
+                received_at__gte=from_time
+            )
+
+        if to_time:
+            queryset = queryset.filter(
+                received_at__lte=to_time
+            )
+
+        after_id = _parse_int_param(
+            self.request,
+            "after_id",
+            default=None,
+            minimum=0,
+            maximum=2**63 - 1,
+        )
+
+        limit = _parse_int_param(
+            self.request,
+            "limit",
+            default=self.DEFAULT_LIMIT,
+            minimum=1,
+            maximum=self.MAX_LIMIT,
+        )
+
+        if after_id is not None:
+            queryset = queryset.filter(
+                id__gt=after_id
+            ).order_by("id")
+
+        else:
+            queryset = queryset.order_by(
+                "-received_at",
+                "-id",
+            )
+
+        return queryset[:limit]
+
+    # =====================================================
+    # POST /api/v1/measurements/
+    #
+    # Authorization: Bearer <장치 토큰>
+    #
+    # 201 신규 저장
+    # 200 같은 event_id + 같은 본문 재전송 (중복 저장 없음)
+    # 400 본문 오류 / 401 토큰 없음·불일치 / 403 장치·교량 불일치
+    # 409 같은 event_id + 다른 본문
+    # =====================================================
+    def create(self, request, *args, **kwargs):
+
+        # -------------------------------------------------
+        # 1. 장치 인증
+        # -------------------------------------------------
+        token = extract_bearer_token(request)
+
+        if token is None:
+            return _ingest_error(
+                status.HTTP_401_UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "Authorization: Bearer <장치 토큰> 헤더가 필요합니다.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        device = (
+            Device.objects
+            .select_related("bridge")
+            .filter(
+                token_hash=hash_device_token(token)
+            )
+            .first()
+        )
+
+        if device is None:
+            return _ingest_error(
+                status.HTTP_401_UNAUTHORIZED,
+                "INVALID_TOKEN",
+                "등록되지 않은 장치 토큰입니다.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        if not device.is_active:
+            return _ingest_error(
+                status.HTTP_403_FORBIDDEN,
+                "DEVICE_INACTIVE",
+                "비활성화된 장치입니다.",
+            )
+
+        # -------------------------------------------------
+        # 2. 본문 파싱 및 검증
+        # -------------------------------------------------
+        try:
+            payload = request.data
+
+        except ParseError:
+            return _ingest_error(
+                status.HTTP_400_BAD_REQUEST,
+                "INVALID_JSON",
+                "JSON 본문을 해석할 수 없습니다.",
+            )
+
+        cleaned, errors = validate_ingest_payload(payload)
+
+        if errors:
+            return _ingest_error(
+                status.HTTP_400_BAD_REQUEST,
+                "INVALID_PAYLOAD",
+                "필드 검증 실패",
+                errors=errors,
+            )
+
+        # -------------------------------------------------
+        # 3. 토큰의 장치·교량과 본문 일치 확인
+        # -------------------------------------------------
+        if cleaned["device_id"].upper() != device.device_id.upper():
+            return _ingest_error(
+                status.HTTP_403_FORBIDDEN,
+                "DEVICE_MISMATCH",
+                "토큰의 장치와 measurement.device_id가 다릅니다.",
+            )
+
+        if cleaned["bridge_id"] != device.bridge.bridge_id:
+            return _ingest_error(
+                status.HTTP_403_FORBIDDEN,
+                "BRIDGE_MISMATCH",
+                "장치에 등록된 교량과 measurement.bridge_id가 다릅니다.",
+            )
+
+        # -------------------------------------------------
+        # 4. 재전송 확인 (event_id가 있을 때만)
+        # -------------------------------------------------
+        event_id = cleaned["event_id"]
+        payload_hash = hash_payload(payload)
+
+        if event_id is not None:
+            replay = self._replay_response(
+                event_id,
+                payload_hash,
+            )
+
+            if replay is not None:
+                return replay
+
+        # -------------------------------------------------
+        # 5. 저장
+        #
+        # 동시 재전송으로 event_id 고유 제약에 걸리면
+        # 먼저 저장된 행 기준으로 다시 판단한다.
+        # -------------------------------------------------
+        try:
+            with transaction.atomic():
+                measurement = DeviceMeasurement.objects.create(
+                    event_id=event_id,
+                    device=device,
+                    bridge=device.bridge,
+                    received_at=cleaned["received_at"],
+                    uptime_ms=cleaned["uptime_ms"],
+                    x_g=cleaned["x_g"],
+                    y_g=cleaned["y_g"],
+                    z_g=cleaned["z_g"],
+                    temperature_c=cleaned["temperature_c"],
+                    temperature_valid=cleaned["temperature_valid"],
+                    vibration_rms_g=cleaned["vibration_rms_g"],
+                    delta_peak_g=cleaned["delta_peak_g"],
+                    sampling_hz=cleaned["sampling_hz"],
+                    samples=cleaned["samples"],
+                    clips=cleaned["clips"],
+                    missed=cleaned["missed"],
+                    raw_payload=payload,
+                    payload_hash=payload_hash,
+                )
+
+        except IntegrityError:
+            replay = (
+                self._replay_response(event_id, payload_hash)
+                if event_id is not None
+                else None
+            )
+
+            if replay is not None:
+                return replay
+
+            raise
+
+        return Response(
+            {
+                "status": "received",
+                "measurement_id": measurement.id,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+    def _replay_response(self, event_id, payload_hash):
+        existing = (
+            DeviceMeasurement.objects
+            .filter(event_id=event_id)
+            .first()
+        )
+
+        if existing is None:
+            return None
+
+        if existing.payload_hash != payload_hash:
+            return _ingest_error(
+                status.HTTP_409_CONFLICT,
+                "EVENT_CONFLICT",
+                "같은 event_id로 다른 본문이 이미 저장되어 있습니다.",
+            )
+
+        return Response(
+            {
+                "status": "received",
+                "measurement_id": existing.id,
+                "duplicate": True,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+# =========================================================
+# HW 장치와 연결 상태
+#
+# GET /api/v1/devices/?bridge_id=
+# GET /api/v1/devices/{id}/
+#
+# 장치 등록과 토큰 발급은 관리 명령으로만 한다.
+#   python manage.py register_device --help
+# =========================================================
+class DeviceViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = (
+        Device.objects
+        .select_related("bridge")
+        .all()
+    )
+
+    serializer_class = DeviceSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+
+        bridge_id = self.request.query_params.get("bridge_id")
+
+        if bridge_id:
+            queryset = queryset.filter(
+                bridge__bridge_id=bridge_id
+            )
+
+        return queryset
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+
+        context["now"] = timezone.now()
+
+        context["stale_after_seconds"] = _parse_int_param(
+            self.request,
+            "stale_after",
+            default=settings.DEVICE_STALE_AFTER_SECONDS,
+            minimum=1,
+            maximum=86400,
+        )
+
+        return context
 
 
 # =========================================================

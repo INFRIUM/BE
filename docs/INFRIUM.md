@@ -14,8 +14,8 @@ INFRIUM은 시간순으로 계측값을 수집하고, 이상 탐지와 구조 �
 
 ```mermaid
 flowchart LR
-    HW["HW · ESP32 / 센서"] -->|"원시 계측"| BE["BE · Django REST Framework / MySQL"]
-    BE -->|"Window와 계측 데이터 · 자동 전달 후속"| A1["AI① · 특징 추출 / Isolation Forest"]
+    HW["HW · ESP32(MPU-6050, DS18B20) → Pi4 엣지"] -->|"약 1초 구간 집계 · POST /measurements/"| BE["BE · Django REST Framework / MySQL"]
+    BE -->|"GET /measurements/?after_id= · 자동 수집 후속"| A1["AI① · 특징 추출 / Isolation Forest"]
     A1 -->|"Window와 AI① 결과 · 자동 호출 후속"| A2["AI② · XGBoost Model C"]
     A2 -->|"결과 JSON · BE 수신 API 구현, 자동 전송 후속"| BE
     BE -->|"조회 REST API"| FE["FE · 대시보드 / 3D 디지털 트윈"]
@@ -23,7 +23,7 @@ flowchart LR
 
 | 파트 | 입력 | 처리 | 출력과 연동 상태 |
 | --- | --- | --- | --- |
-| HW | 교량 모형의 진동, 하중과 실험 조건 | ESP32와 가속도 센서 계측, 센서 식별, 시간과 순번 부여 | `event_id`, `sensor_id`, `measured_at`, 3축 가속도 등. BE 배치 형식은 구현되어 있으며 실제 장치의 실시간 송신 검증은 후속 |
+| HW | 교량 모형의 진동과 온도 | ESP32가 MPU-6050(±2g, 목표 200Hz)과 DS18B20을 읽어 약 1초 구간을 평균·RMS·Delta Peak로 집계하고 Pi4 엣지 서버가 수신 | `device_id`, `received_at`, 평균 `x/y/z_g`, `temperature_c`, `vibration_rms_g`, 품질 지표. 원시 파형과 계측 시각은 없음. HW 연동 명세 v0.1 기준 BE 수신 API 구현·테스트 완료, Pi4 → BE 송신 모듈은 HW 구현 예정 |
 | AI① | 센서별 시계열 및 Window 범위 | 전처리, 진동 특징 추출, Isolation Forest 기반 이상 탐지 | `anomaly_score`, `anomaly_label`, `model_version`과 AI② 입력. BE에 저장 모델과 CRUD가 있으며 자동 분석 서비스 연동은 후속 |
 | AI② | AI① 결과 및 Window·실험·교량 식별 정보 | XGBoost Model C로 구조 상태 분류, 품질과 판단 근거 구성 | `damage_class`, 확률, `data_quality`, `evidence`, 처리 상태. Django 수신 계약은 코드 확인. 모델 실행과 자동 호출·전송 검증은 후속 |
 | BE | 원시 계측 배치, AI② 결과 JSON, 사용자 API 요청 | 식별자와 계약 검증, 트랜잭션 저장, 결과 조회, 사용자 토큰 및 알림 상태 관리 | MySQL 레코드와 REST 응답. 자동 Window 생성·분석 호출·위험도 산정은 후속 |
@@ -34,11 +34,11 @@ AI①의 이상 점수는 센서 신호의 이상 징후를, AI②의 `NORMAL / 
 ## 데이터 라이프사이클
 
 1. 실험 시작 전에 교량, 구조 부재, 센서 및 실험 메타데이터를 등록한다. 센서의 3D 좌표는 모델에서의 위치 표시를 지원한다. 좌표 원점, 단위, 축 방향은 FE와 HW가 통합 시 합의한다.
-2. 계측 송신 측은 측정별 `event_id`를 구성하고 교량별 배열로 보낸다. Django는 교량과 실험 소속, 센서 활성 여부, 이벤트 고유성을 확인한 뒤 `Measurement`로 저장한다. 한 배치의 저장은 원자적으로 처리된다.
-3. 분석 작업은 시간 구간과 포함된 계측을 `AnalysisWindow`로 연결한다. 현재 Window와 Measurement 간 연결은 모델과 API로 지원하며, 배치 수신이 Window를 자동 생성하는 흐름은 후속이다.
+2. BE가 장치(ESP32 MAC)를 교량에 등록하고 장치 토큰을 발급한다. Pi4는 구간 집계값 1건씩 `POST /api/v1/measurements/`로 보낸다. Django는 토큰·장치·교량 일치와 14개 필드를 검증한 뒤 `DeviceMeasurement`로 저장한다. `event_id`가 있으면 재전송을 `200`, 본문 충돌을 `409`로 처리한다. 기존 센서별 원시 계측 `Measurement`는 `/sensor-measurements/`로 이동해 유지된다.
+3. AI①은 `after_id`로 새 계측을 가져가 분석하고, 사용한 계측을 `AnalysisWindow.device_measurements`로 연결할 수 있다. Window를 누가 언제 만드는지와 자동 수집 방식은 AI 담당과 확정한다.
 4. AI①은 Window의 신호에서 특징을 추출하고 센서별 이상 결과를 만든다. `AnomalyResult`는 Window·센서·모델 버전으로 결과를 추적한다. Window의 `ai1_payload`와 `ai2_request_payload`는 파트 간 JSON을 보존할 수 있다.
 5. AI②는 구조 상태·확률·품질·근거를 결과 JSON으로 제공한다. BE는 `ai2-risk-evidence-v1`을 검증하고, 일치하는 Window가 있으면 연결한다. Window가 없더라도 원본과 결과를 보존한다.
-6. 대시보드는 BE의 계측·센서·AI② 조회 API를 사용한다. 센서별 그래프는 교량과 시간 구간으로 범위를 좁히고, 디지털 트윈은 센서의 `model_x/y/z`와 부재 정보를 사용한다. Window에 연결되지 않은 분석은 교량별 조회에서 빠지므로 FE 연동에서 별도 처리 기준이 필요하다.
+6. 대시보드는 BE의 계측·센서·AI② 조회 API를 사용한다. 디지털 트윈은 `GET /api/v1/devices/`의 마지막 수신 시각과 `is_stale`로 통신 단절을 구조 이상과 구분해 표시한다. 센서별 그래프는 교량과 시간 구간으로 범위를 좁히고, 디지털 트윈은 센서의 `model_x/y/z`와 부재 정보를 사용한다. Window에 연결되지 않은 분석은 교량별 조회에서 빠지므로 FE 연동에서 별도 처리 기준이 필요하다.
 
 ### 검증된 위험도 정책 적용 이후
 
@@ -57,7 +57,7 @@ flowchart LR
 | 범위 | 현재 상태 | 완료 판단 기준 |
 | --- | --- | --- |
 | BE 기반 | 모델, MySQL 설정, 마이그레이션, CRUD 코드 확인 | 개발 DB에서 마이그레이션 및 기본 CRUD 실행 확인 |
-| 계측 수신·조회 | Batch, 중복 검증, 원자적 저장, 시간 필터 코드 확인 | 실제 장치 입력과 재전송을 포함한 재현 가능한 검증 |
+| 계측 수신·조회 | HW 명세 v0.1 수신 API, 장치 토큰, 재전송 200/409, 조회·장치 상태 구현. 자동 테스트 45건 통과(로컬 MySQL) | 실제 Pi4 송신과 재전송을 포함한 종단 시험 |
 | 사용자·알림 | 토큰 인증, 알림 목록·요약·읽음·상태 이력 코드 확인 | 사용자 흐름 및 API 권한 검증 |
 | AI② 수신·조회 | 계약 검증, Window 선택 연결, 원본 보존, 순차 재전송 처리 및 조회 필터 코드 확인 | 실제 AI② 결과로 정상·오류·동시 재시도 검증 |
 | HW → AI① → AI② → BE → FE | 자동 통합 후속 | 교량 모형에서 생성된 동일 이벤트의 계측·분석·화면 표시를 식별자로 추적 |

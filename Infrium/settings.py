@@ -164,3 +164,14 @@ REST_FRAMEWORK = {
         "rest_framework.authentication.TokenAuthentication",
     ],
 }
+
+
+# ==========================================
+# HW 장치 수신
+# ==========================================
+
+# 마지막 저장 후 이 시간(초)이 지나면 GET /devices/에서 is_stale=true.
+# HW는 약 1초마다 전송한다.
+DEVICE_STALE_AFTER_SECONDS = int(
+    os.getenv("DEVICE_STALE_AFTER_SECONDS", "10")
+)

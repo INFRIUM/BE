@@ -1,3 +1,707 @@
-from django.test import TestCase
+# myapp/tests.py
+#
+# HW(Pi4) → BE 구간 집계 계측 수신 계약 테스트
+# 기준: INFREUM HW-BE 통신 연동 명세 v0.1 6·7·13절
+#
+# 아래 측정값은 명세 3절 예시의 구조를 따른 테스트 입력이며
+# 실제 계측 DB에 저장되지 않는다 (Django 테스트 DB 사용).
 
-# Create your tests here.
+import copy
+import io
+import uuid
+from datetime import timedelta
+
+from django.core.management import call_command
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from .device_ingest import generate_device_token, hash_device_token
+from .models import (
+    AnalysisWindow,
+    Bridge,
+    Device,
+    DeviceMeasurement,
+    Measurement,
+    Sensor,
+)
+
+
+DEVICE_ID = "20:E7:C8:65:D8:FC"
+MEASUREMENTS_URL = "/api/v1/measurements/"
+DEVICES_URL = "/api/v1/devices/"
+
+
+def make_payload(**measurement_overrides):
+    measurement = {
+        "device_id": DEVICE_ID,
+        "bridge_id": "BRIDGE_DEV",
+        "uptime_ms": 57396,
+        "x_g": -0.527299,
+        "y_g": 0.321051,
+        "z_g": 0.767257,
+        "temperature_c": 19.188,
+        "temperature_valid": True,
+        "vibration_rms_g": 0.003589,
+        "delta_peak_g": 0.011768,
+        "sampling_hz": 195.15,
+        "samples": 201,
+        "clips": 0,
+        "missed": 5,
+    }
+
+    measurement.update(measurement_overrides)
+
+    return {
+        "received_at": "2026-12-09T09:44:01.746882+00:00",
+        "measurement": measurement,
+    }
+
+
+class DeviceIngestTestBase(TestCase):
+
+    def setUp(self):
+        self.bridge = Bridge.objects.create(
+            bridge_id="BRIDGE_DEV",
+            bridge_type="STEEL_BOX",
+        )
+
+        self.other_bridge = Bridge.objects.create(
+            bridge_id="BOX_01",
+            bridge_type="STEEL_BOX",
+        )
+
+        self.token = generate_device_token()
+
+        self.device = Device.objects.create(
+            device_id=DEVICE_ID,
+            bridge=self.bridge,
+            token_hash=hash_device_token(self.token),
+        )
+
+        self.client = APIClient()
+
+    def post(self, payload, token=None, **extra):
+        if token is None:
+            token = self.token
+
+        headers = {}
+
+        if token:
+            headers["HTTP_AUTHORIZATION"] = f"Bearer {token}"
+
+        headers.update(extra)
+
+        return self.client.post(
+            MEASUREMENTS_URL,
+            payload,
+            format="json",
+            **headers,
+        )
+
+
+# =========================================================
+# 정상 수신
+# =========================================================
+class IngestSuccessTests(DeviceIngestTestBase):
+
+    def test_valid_payload_is_stored_without_changing_fields(self):
+        payload = make_payload()
+
+        response = self.post(payload)
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data["status"], "received")
+
+        row = DeviceMeasurement.objects.get(
+            pk=response.data["measurement_id"]
+        )
+
+        self.assertEqual(row.device, self.device)
+        self.assertEqual(row.bridge, self.bridge)
+        self.assertEqual(row.uptime_ms, 57396)
+        self.assertEqual(row.x_g, -0.527299)
+        self.assertEqual(row.temperature_c, 19.188)
+        self.assertTrue(row.temperature_valid)
+        self.assertEqual(row.sampling_hz, 195.15)
+        self.assertEqual(row.samples, 201)
+        self.assertEqual(row.missed, 5)
+        self.assertEqual(row.raw_payload, payload)
+        self.assertIsNone(row.event_id)
+
+        self.assertEqual(
+            row.received_at.isoformat(),
+            "2026-12-09T09:44:01.746882+00:00",
+        )
+
+        # Pi4 수신 시각과 Django 저장 시각은 분리된다.
+        self.assertNotEqual(row.received_at, row.ingested_at)
+
+    def test_temperature_failure_keeps_null_and_false(self):
+        response = self.post(
+            make_payload(
+                temperature_c=None,
+                temperature_valid=False,
+            )
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+        row = DeviceMeasurement.objects.get()
+
+        self.assertIsNone(row.temperature_c)
+        self.assertFalse(row.temperature_valid)
+
+    def test_extra_keys_are_preserved_in_raw_payload(self):
+        payload = make_payload(boot_id="boot-1")
+        payload["schema_version"] = "hw-v0.1"
+
+        response = self.post(payload)
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            DeviceMeasurement.objects.get().raw_payload,
+            payload,
+        )
+
+    def test_mac_address_case_is_ignored(self):
+        response = self.post(
+            make_payload(device_id=DEVICE_ID.lower())
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+
+# =========================================================
+# 본문 오류: 400, 저장 없음
+# =========================================================
+class IngestValidationTests(DeviceIngestTestBase):
+
+    def assertRejected(self, payload, field):
+        response = self.post(payload)
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(response.data["status"], "error")
+        self.assertEqual(response.data["code"], "INVALID_PAYLOAD")
+        self.assertIn(field, response.data["errors"])
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_missing_field(self):
+        payload = make_payload()
+        del payload["measurement"]["missed"]
+
+        self.assertRejected(payload, "measurement.missed")
+
+    def test_missing_received_at(self):
+        payload = make_payload()
+        del payload["received_at"]
+
+        self.assertRejected(payload, "received_at")
+
+    def test_received_at_without_timezone(self):
+        payload = make_payload()
+        payload["received_at"] = "2026-12-09T09:44:01"
+
+        self.assertRejected(payload, "received_at")
+
+    def test_boolean_is_not_a_number(self):
+        self.assertRejected(
+            make_payload(x_g=True),
+            "measurement.x_g",
+        )
+
+    def test_numeric_string_is_not_a_number(self):
+        self.assertRejected(
+            make_payload(y_g="0.32"),
+            "measurement.y_g",
+        )
+
+    def test_float_is_not_an_integer(self):
+        self.assertRejected(
+            make_payload(samples=201.0),
+            "measurement.samples",
+        )
+
+    def test_number_is_not_a_boolean(self):
+        self.assertRejected(
+            make_payload(temperature_valid=1),
+            "measurement.temperature_valid",
+        )
+
+    def test_negative_rms(self):
+        self.assertRejected(
+            make_payload(vibration_rms_g=-0.1),
+            "measurement.vibration_rms_g",
+        )
+
+    def test_zero_sampling_hz(self):
+        self.assertRejected(
+            make_payload(sampling_hz=0),
+            "measurement.sampling_hz",
+        )
+
+    def test_clips_greater_than_samples(self):
+        self.assertRejected(
+            make_payload(samples=10, clips=11),
+            "measurement.clips",
+        )
+
+    def test_temperature_out_of_range(self):
+        self.assertRejected(
+            make_payload(temperature_c=130.0),
+            "measurement.temperature_c",
+        )
+
+    def test_valid_temperature_requires_value(self):
+        self.assertRejected(
+            make_payload(temperature_c=None, temperature_valid=True),
+            "measurement.temperature_c",
+        )
+
+    def test_invalid_temperature_requires_null(self):
+        self.assertRejected(
+            make_payload(temperature_c=19.0, temperature_valid=False),
+            "measurement.temperature_c",
+        )
+
+    def test_invalid_event_id(self):
+        payload = make_payload()
+        payload["event_id"] = "not-a-uuid"
+
+        self.assertRejected(payload, "event_id")
+
+    def test_measurement_must_be_object(self):
+        self.assertRejected(
+            {"received_at": "2026-12-09T09:44:01+00:00", "measurement": []},
+            "measurement",
+        )
+
+    def test_nan_is_rejected_as_invalid_json(self):
+        response = self.client.post(
+            MEASUREMENTS_URL,
+            data='{"received_at": "2026-12-09T09:44:01+00:00", '
+                 '"measurement": {"x_g": NaN}}',
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self.token}",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["code"], "INVALID_JSON")
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+
+# =========================================================
+# 인증·권한: 401/403, 저장 없음
+# =========================================================
+class IngestAuthTests(DeviceIngestTestBase):
+
+    def test_missing_token(self):
+        response = self.post(make_payload(), token="")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.data["code"], "UNAUTHORIZED")
+        self.assertEqual(response["WWW-Authenticate"], "Bearer")
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_wrong_token(self):
+        response = self.post(make_payload(), token="wrong-token")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.data["code"], "INVALID_TOKEN")
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_drf_token_scheme_is_not_accepted(self):
+        response = self.client.post(
+            MEASUREMENTS_URL,
+            make_payload(),
+            format="json",
+            HTTP_AUTHORIZATION=f"Token {self.token}",
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_inactive_device(self):
+        self.device.is_active = False
+        self.device.save()
+
+        response = self.post(make_payload())
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data["code"], "DEVICE_INACTIVE")
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_device_id_must_match_token(self):
+        response = self.post(
+            make_payload(device_id="AA:BB:CC:DD:EE:FF")
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data["code"], "DEVICE_MISMATCH")
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_bridge_id_must_match_registration(self):
+        response = self.post(make_payload(bridge_id="BOX_01"))
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data["code"], "BRIDGE_MISMATCH")
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+
+# =========================================================
+# event_id 재전송: 200 / 409
+# =========================================================
+class IngestReplayTests(DeviceIngestTestBase):
+
+    def test_same_event_and_body_returns_200_without_new_row(self):
+        payload = make_payload()
+        payload["event_id"] = str(uuid.uuid4())
+
+        first = self.post(payload)
+        second = self.post(copy.deepcopy(payload))
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.data["status"], "received")
+        self.assertTrue(second.data["duplicate"])
+
+        self.assertEqual(
+            second.data["measurement_id"],
+            first.data["measurement_id"],
+        )
+
+        self.assertEqual(DeviceMeasurement.objects.count(), 1)
+
+    def test_same_event_with_different_body_returns_409(self):
+        payload = make_payload()
+        payload["event_id"] = str(uuid.uuid4())
+
+        self.post(payload)
+
+        changed = copy.deepcopy(payload)
+        changed["measurement"]["x_g"] = 0.1
+
+        response = self.post(changed)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["code"], "EVENT_CONFLICT")
+        self.assertEqual(DeviceMeasurement.objects.count(), 1)
+
+    def test_without_event_id_each_post_is_stored(self):
+        self.post(make_payload())
+        self.post(make_payload())
+
+        self.assertEqual(DeviceMeasurement.objects.count(), 2)
+
+
+# =========================================================
+# 조회: FE·AI①
+# =========================================================
+class MeasurementQueryTests(DeviceIngestTestBase):
+
+    def setUp(self):
+        super().setUp()
+
+        base = timezone.now() - timedelta(minutes=10)
+
+        self.rows = []
+
+        for i in range(3):
+            payload = make_payload(uptime_ms=1000 * i)
+            payload["received_at"] = (
+                base + timedelta(seconds=i)
+            ).isoformat()
+
+            response = self.post(payload)
+
+            self.rows.append(response.data["measurement_id"])
+
+    def test_list_is_newest_first(self):
+        response = self.client.get(MEASUREMENTS_URL)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in response.data],
+            list(reversed(self.rows)),
+        )
+
+        item = response.data[0]
+
+        self.assertEqual(item["device_id"], DEVICE_ID)
+        self.assertEqual(item["bridge_id"], "BRIDGE_DEV")
+        self.assertNotIn("raw_payload", item)
+
+    def test_after_id_is_ascending_for_incremental_pull(self):
+        response = self.client.get(
+            MEASUREMENTS_URL,
+            {"after_id": self.rows[0]},
+        )
+
+        self.assertEqual(
+            [item["id"] for item in response.data],
+            self.rows[1:],
+        )
+
+    def test_limit(self):
+        response = self.client.get(MEASUREMENTS_URL, {"limit": 1})
+
+        self.assertEqual(len(response.data), 1)
+
+    def test_invalid_limit(self):
+        response = self.client.get(MEASUREMENTS_URL, {"limit": 0})
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_filters(self):
+        self.assertEqual(
+            len(self.client.get(
+                MEASUREMENTS_URL,
+                {"bridge_id": "BOX_01"},
+            ).data),
+            0,
+        )
+
+        self.assertEqual(
+            len(self.client.get(
+                MEASUREMENTS_URL,
+                {"device_id": DEVICE_ID.lower()},
+            ).data),
+            3,
+        )
+
+    def test_retrieve_includes_raw_payload(self):
+        response = self.client.get(
+            f"{MEASUREMENTS_URL}{self.rows[0]}/"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("raw_payload", response.data)
+
+    def test_measurements_are_not_editable(self):
+        url = f"{MEASUREMENTS_URL}{self.rows[0]}/"
+
+        self.assertEqual(self.client.put(url, {}).status_code, 405)
+        self.assertEqual(self.client.patch(url, {}).status_code, 405)
+        self.assertEqual(self.client.delete(url).status_code, 405)
+
+
+# =========================================================
+# 장치 연결 상태: 디지털 트윈
+# =========================================================
+class DeviceStatusTests(DeviceIngestTestBase):
+
+    def test_device_without_data_is_stale(self):
+        response = self.client.get(DEVICES_URL)
+
+        self.assertEqual(response.status_code, 200)
+
+        item = response.data[0]
+
+        self.assertEqual(item["device_id"], DEVICE_ID)
+        self.assertIsNone(item["last_ingested_at"])
+        self.assertIsNone(item["latest_measurement"])
+        self.assertTrue(item["is_stale"])
+        self.assertNotIn("token_hash", item)
+
+    def test_recent_measurement_is_not_stale(self):
+        self.post(make_payload())
+
+        item = self.client.get(DEVICES_URL).data[0]
+
+        self.assertFalse(item["is_stale"])
+        self.assertEqual(
+            item["latest_measurement"]["x_g"],
+            -0.527299,
+        )
+
+    @override_settings(DEVICE_STALE_AFTER_SECONDS=5)
+    def test_old_measurement_is_stale(self):
+        self.post(make_payload())
+
+        DeviceMeasurement.objects.update(
+            ingested_at=timezone.now() - timedelta(seconds=30)
+        )
+
+        item = self.client.get(DEVICES_URL).data[0]
+
+        self.assertTrue(item["is_stale"])
+        self.assertGreaterEqual(
+            item["seconds_since_last_ingest"],
+            30,
+        )
+
+    def test_devices_are_read_only(self):
+        response = self.client.post(
+            DEVICES_URL,
+            {"device_id": "X"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 405)
+
+
+# =========================================================
+# AI① Window가 HW 계측을 묶을 수 있다
+# =========================================================
+class AnalysisWindowLinkTests(DeviceIngestTestBase):
+
+    def test_window_links_device_measurements(self):
+        ids = [
+            self.post(make_payload()).data["measurement_id"]
+            for _ in range(2)
+        ]
+
+        response = self.client.post(
+            "/api/v1/analysis-windows/",
+            {
+                "window_id": "WIN-DEV-001",
+                "bridge": self.bridge.pk,
+                "start_at": "2026-12-09T09:44:00Z",
+                "end_at": "2026-12-09T09:44:02Z",
+                "device_measurements": ids,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+
+        window = AnalysisWindow.objects.get(window_id="WIN-DEV-001")
+
+        self.assertEqual(
+            sorted(window.device_measurements.values_list("id", flat=True)),
+            sorted(ids),
+        )
+
+
+# =========================================================
+# 기존 센서별 원시 계측은 /sensor-measurements/로 이동
+# =========================================================
+class SensorMeasurementRouteTests(DeviceIngestTestBase):
+
+    def test_batch_moved_to_sensor_measurements(self):
+        Sensor.objects.create(
+            bridge=self.other_bridge,
+            sensor_id="ACC_BOX_01",
+            sensor_type="ACC",
+            location="center",
+            default_unit="g",
+        )
+
+        response = self.client.post(
+            "/api/v1/sensor-measurements/batch/",
+            {
+                "bridge_id": "BOX_01",
+                "measurements": [
+                    {
+                        "event_id": "EVT-1",
+                        "sensor_id": "ACC_BOX_01",
+                        "measured_at": "2026-12-09T09:00:00Z",
+                        "ax_g": 0.01,
+                        "ay_g": 0.0,
+                        "az_g": 1.0,
+                    }
+                ],
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(Measurement.objects.count(), 1)
+
+        self.assertEqual(
+            len(self.client.get("/api/v1/sensor-measurements/").data),
+            1,
+        )
+
+
+# =========================================================
+# 장치 등록 명령
+# =========================================================
+class RegisterDeviceCommandTests(TestCase):
+
+    def setUp(self):
+        Bridge.objects.create(
+            bridge_id="BRIDGE_DEV",
+            bridge_type="STEEL_BOX",
+        )
+
+    def register(self, *args):
+        out = io.StringIO()
+
+        call_command("register_device", *args, stdout=out)
+
+        return out.getvalue()
+
+    def issued_token(self, output):
+        lines = output.splitlines()
+        index = next(
+            i for i, line in enumerate(lines)
+            if line.startswith("장치 토큰")
+        )
+
+        return next(
+            line for line in lines[index + 1:]
+            if line.strip()
+        ).strip()
+
+    def test_register_issues_working_token(self):
+        output = self.register(
+            "--device-id", DEVICE_ID.lower(),
+            "--bridge-id", "BRIDGE_DEV",
+        )
+
+        token = self.issued_token(output)
+
+        device = Device.objects.get()
+
+        self.assertEqual(device.device_id, DEVICE_ID)
+        self.assertNotEqual(device.token_hash, token)
+        self.assertEqual(device.token_hash, hash_device_token(token))
+
+        response = APIClient().post(
+            MEASUREMENTS_URL,
+            make_payload(),
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+    def test_reissue_invalidates_old_token(self):
+        old = self.issued_token(
+            self.register(
+                "--device-id", DEVICE_ID,
+                "--bridge-id", "BRIDGE_DEV",
+            )
+        )
+
+        new = self.issued_token(
+            self.register(
+                "--device-id", DEVICE_ID,
+                "--issue-token",
+            )
+        )
+
+        self.assertNotEqual(old, new)
+
+        response = APIClient().post(
+            MEASUREMENTS_URL,
+            make_payload(),
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {old}",
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_update_without_reissue_prints_no_token(self):
+        self.register(
+            "--device-id", DEVICE_ID,
+            "--bridge-id", "BRIDGE_DEV",
+        )
+
+        output = self.register(
+            "--device-id", DEVICE_ID,
+            "--deactivate",
+        )
+
+        self.assertNotIn("장치 토큰", output)
+        self.assertFalse(Device.objects.get().is_active)

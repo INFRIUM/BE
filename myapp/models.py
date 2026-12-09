@@ -482,6 +482,198 @@ class Measurement(models.Model):
 
 
 # =========================================================
+# 5-1. HW 장치 (ESP32)
+#
+# INFREUM HW-BE 통신 연동 명세 v0.1 8절 Device
+#
+# device_id는 ESP32 Wi-Fi MAC 주소다. 식별자일 뿐 인증 수단이
+# 아니므로, Pi4 → BE 수신은 장치별 Bearer 토큰으로 인증한다.
+# 토큰 원문은 저장하지 않고 SHA-256 해시만 저장한다.
+# =========================================================
+
+class Device(models.Model):
+    id = models.BigAutoField(
+        primary_key=True,
+    )
+
+    device_id = models.CharField(
+        max_length=64,
+        unique=True,
+        db_index=True,
+    )
+
+    bridge = models.ForeignKey(
+        Bridge,
+        on_delete=models.PROTECT,
+        related_name="devices",
+    )
+
+    name = models.CharField(
+        max_length=100,
+        blank=True,
+    )
+
+    # 사람이 읽는 설치 위치
+    location = models.CharField(
+        max_length=255,
+        blank=True,
+    )
+
+    # Digital Twin 모델 내부 좌표
+    model_x = models.FloatField(
+        null=True,
+        blank=True,
+    )
+
+    model_y = models.FloatField(
+        null=True,
+        blank=True,
+    )
+
+    model_z = models.FloatField(
+        null=True,
+        blank=True,
+    )
+
+    firmware_version = models.CharField(
+        max_length=50,
+        blank=True,
+    )
+
+    is_active = models.BooleanField(
+        default=True,
+    )
+
+    token_hash = models.CharField(
+        max_length=64,
+        blank=True,
+        db_index=True,
+        editable=False,
+    )
+
+    token_issued_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+    )
+
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    updated_at = models.DateTimeField(
+        auto_now=True,
+    )
+
+    class Meta:
+        db_table = "devices"
+        ordering = ["device_id"]
+
+    def __str__(self):
+        return f"{self.device_id} ({self.bridge.bridge_id})"
+
+
+# =========================================================
+# 5-2. HW 구간 집계 계측값
+#
+# INFREUM HW-BE 통신 연동 명세 v0.1 3·4절
+#
+# ESP32가 약 1초 구간을 집계한 값 1건을 Pi4가 전달한다.
+# 필드명과 단위(g, °C, Hz)는 HW 계약을 그대로 유지한다.
+#
+# - received_at: Pi4 수신 시각 (계측 시각이 아님)
+# - ingested_at: Django 저장 시각
+# - temperature_c: 측정 실패 시 NULL (0으로 치환하지 않음)
+# - raw_payload: 수신 JSON 원본
+#
+# 측정값은 수정하지 않는다. 분석 결과는 별도 모델에 저장한다.
+# =========================================================
+
+class DeviceMeasurement(models.Model):
+    # 약 1초마다 1행이 쌓이므로 BigAutoField 사용
+    id = models.BigAutoField(
+        primary_key=True,
+    )
+
+    # Pi4 → BE 재전송 중복 방지용 UUID
+    # HW v0.1에는 아직 없으므로 선택값이다.
+    event_id = models.UUIDField(
+        null=True,
+        blank=True,
+        unique=True,
+    )
+
+    device = models.ForeignKey(
+        Device,
+        on_delete=models.PROTECT,
+        related_name="measurements",
+    )
+
+    bridge = models.ForeignKey(
+        Bridge,
+        on_delete=models.PROTECT,
+        related_name="device_measurements",
+    )
+
+    received_at = models.DateTimeField()
+
+    ingested_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    # 부팅 이후 경과 시간. 32비트 순환 값을 담기 위해 BigInteger 사용
+    uptime_ms = models.BigIntegerField()
+
+    # 구간 평균 가속도 (중력 성분 포함)
+    x_g = models.FloatField()
+    y_g = models.FloatField()
+    z_g = models.FloatField()
+
+    temperature_c = models.FloatField(
+        null=True,
+        blank=True,
+    )
+
+    temperature_valid = models.BooleanField()
+
+    vibration_rms_g = models.FloatField()
+    delta_peak_g = models.FloatField()
+
+    sampling_hz = models.FloatField()
+    samples = models.PositiveIntegerField()
+    clips = models.PositiveIntegerField()
+    missed = models.PositiveIntegerField()
+
+    raw_payload = models.JSONField()
+
+    # 재전송 본문 비교용 SHA-256 (정렬된 키의 JSON 기준)
+    # DB JSON 컬럼의 실수 표현 차이와 무관하게 비교하기 위해 둔다.
+    payload_hash = models.CharField(
+        max_length=64,
+    )
+
+    class Meta:
+        db_table = "device_measurements"
+
+        indexes = [
+            models.Index(
+                fields=["device", "received_at"]
+            ),
+            models.Index(
+                fields=["bridge", "received_at"]
+            ),
+        ]
+
+        ordering = ["received_at", "id"]
+
+    def __str__(self):
+        return (
+            f"{self.device.device_id} / "
+            f"{self.received_at}"
+        )
+
+
+# =========================================================
 # 6. 분석 Window
 #
 # D13 window_id
@@ -519,6 +711,14 @@ class AnalysisWindow(models.Model):
 
     measurements = models.ManyToManyField(
         Measurement,
+        related_name="analysis_windows",
+        blank=True,
+    )
+
+    # HW 구간 집계값(DeviceMeasurement) 묶음
+    # AI①이 분석에 사용한 계측을 추적하는 데 사용한다.
+    device_measurements = models.ManyToManyField(
+        DeviceMeasurement,
         related_name="analysis_windows",
         blank=True,
     )
