@@ -417,7 +417,7 @@ FE 연동 확인용 시험 이벤트는 `python manage.py create_test_impact_eve
 
 알림 목록(`GET /api/v1/alerts/`)은 v2 알림에 `impact_event_id`, `impact_at`, `risk_score`, `display_mode`를 함께 준다(v1 알림은 `null`).
 
-> **v1은 기록용.** AI②는 이 절의 v1(`ai2-risk-evidence-v1`)을 더 이상 쓰지 않으며, HW 축소 교량 B2 위험등급용 JSON 계약 v2 초안(`ai2-hw-grade-v2-draft`)을 [INFRIUM/AI-2#27](https://github.com/INFRIUM/AI-2/issues/27)에 공유했다. v2는 `risk_score`(0–100 또는 보류 시 `null`)와 `risk_level`(`NORMAL`~`DANGER`, `HELD`)에 값이 들어오고, 교량별 `display.mode`(`GRADE`/`HOLD`/`DEMO`)와 `demo` 구분이 있다. v1의 "`risk_score`·`risk_level`은 항상 `null`" 검증과 충돌하므로 v1 수신 API로는 v2를 받을 수 없어 v2는 6.0절의 별도 경로로 받는다. 아래 6.1–6.4는 코드에 남아 있는 v1 기준이며, v1 Ingest는 사용자 토큰이 필요하다(4절). FE 코드(`FE-JUNGSU`, `develop`)가 `risk-results`, `analysis-windows`, `anomaly-results` 조회를 쓰고 있어 v1 모델과 API는 최종 발표 이후 FE와 함께 정리한다.
+> **v1은 기록용.** AI②는 이 절의 v1(`ai2-risk-evidence-v1`)을 더 이상 쓰지 않으며, HW 축소 교량 B2 위험등급용 JSON 계약 v2 초안(`ai2-hw-grade-v2-draft`)을 [INFRIUM/AI-2#27](https://github.com/INFRIUM/AI-2/issues/27)에 공유했다. v2는 `risk_score`(0–100 또는 보류 시 `null`)와 `risk_level`(`NORMAL`~`DANGER`, `HELD`)에 값이 들어오고, 교량별 `display.mode`(`GRADE`/`HOLD`/`DEMO`)와 `demo` 구분이 있다. v1의 "`risk_score`·`risk_level`은 항상 `null`" 검증과 충돌하므로 v1 수신 API로는 v2를 받을 수 없어 v2는 6.0절의 별도 경로로 받는다. 아래 6.1–6.4는 코드에 남아 있는 v1 기준이며, v1 Ingest는 사용자 토큰이 필요하다(4절). FE 코드(`FE-JUNGSU`, `develop`)가 v1 조회 API(`risk-results`, `analysis-windows`, `anomaly-results`)를 사용 중이다.
 
 ### 6.1 수신 · `POST /api/v1/ai2-analysis-results/ingest/`
 
