@@ -124,7 +124,7 @@ erDiagram
 
 | 필드 | 형식과 목적 |
 | --- | --- |
-| `id` | BigAutoField. AI① 증분 수집 커서(`after_id`)로 사용. |
+| `id` | BigAutoField. 증분 조회 커서(`after_id`)로 사용. |
 | `event_id` | 선택 UUID, 전역 고유(NULL 다수 허용). Pi4 → BE 재전송 중복 방지. |
 | `device`, `bridge` | 토큰으로 확인된 장치와 그 장치의 등록 교량(PROTECT). |
 | `received_at` | Pi4 수신 시각(UTC). 계측 시각이 아니다. |
@@ -141,7 +141,7 @@ erDiagram
 
 ### 2.7 AnalysisWindow · `analysis_windows`
 
-`window_id`(최대 100자, 전역 고유), `bridge`, 선택적 `experiment`, `start_at / end_at`, 다대다 `measurements`와 `device_measurements`, `created_at`을 저장한다. AI①은 분석에 사용한 `DeviceMeasurement` id 목록을 `device_measurements`로 연결할 수 있다. 계측 샘플과 시간 범위를 함께 남겨 모델 결과의 출처를 추적한다. `schema_version`, 선택적 JSON `ai1_payload`와 `ai2_request_payload`는 분석 간 계약과 전송 데이터를 기록할 수 있는 필드다. `(bridge, end_at)` 복합 인덱스가 있으며 자동 Window 생성·갱신 작업은 후속이다.
+`window_id`(최대 100자, 전역 고유), `bridge`, 선택적 `experiment`, `start_at / end_at`, 다대다 `measurements`와 `device_measurements`, `created_at`을 저장한다. `device_measurements`는 HW 1초 집계값을 Window에 묶을 수 있게 둔 연결이다. AI①은 원시 파형을 HW에서 직접 받으므로 현재 이 연결을 쓰지 않는다(PR #7 AI① 코멘트). 계측 샘플과 시간 범위를 함께 남겨 모델 결과의 출처를 추적한다. `schema_version`, 선택적 JSON `ai1_payload`와 `ai2_request_payload`는 분석 간 계약과 전송 데이터를 기록할 수 있는 필드다. `(bridge, end_at)` 복합 인덱스가 있으며 자동 Window 생성·갱신 작업은 후속이다.
 
 ### 2.8 AnomalyResult · `anomaly_results`
 
@@ -173,14 +173,13 @@ erDiagram
 flowchart LR
     ESP["ESP32 · MPU-6050 / DS18B20"] -->|"1초마다 집계값"| PI["Pi4 엣지 · 개별 로컬 저장"]
     PI -->|"10초마다 POST /measurements/batch/ · 이벤트는 POST /measurements/"| BE["BE · DeviceMeasurement"]
-    BE -->|"GET /measurements/?after_id="| A1["AI①"]
-    A1 -->|"POST /analysis-windows/ · device_measurements"| BE
+    ESP -->|"충격 후 원시 파형 CSV · 직접 전달"| A1["AI① · B2"]
     A1 --> A2["AI②"]
-    A2 -->|"POST /ai2-analysis-results/ingest/"| BE
-    BE -->|"GET /measurements/ · /devices/ · /ai2-analysis-results/"| FE["FE · 대시보드 / DT"]
+    A2 -->|"결과 JSON v2 초안 · 전달 방식 미정"| BE
+    BE -->|"GET /measurements/ · /devices/ · AI② 결과"| FE["FE · 대시보드 / DT"]
 ```
 
-AI①이 BE에서 가져가는 방식(pull)은 현재 구현 기준이다. BE가 AI①을 호출하는 push 방식과 Window 생성 책임은 AI 담당과 확정한다.
+BE의 1초 집계값은 상시 모니터링과 디지털 트윈 표시용이다. AI①의 B2 판정에는 원시 파형이 필요하므로 HW가 AI①에 CSV로 직접 전달하고, AI①은 BE 계측 API를 호출하지 않는다(PR #7 AI① 코멘트, 2026-12-09). AI② 결과는 JSON 계약 v2 초안(INFRIUM/AI-2#27)으로 바뀔 예정이며 6절의 v1 수신은 v2 구현 전까지 남아 있다.
 
 ### 3.1 HW 수신 · `POST /api/v1/measurements/`
 
@@ -352,6 +351,8 @@ Authorization: Token <token>
 
 ## 6. AI② → BE 계약
 
+> **v2로 교체 예정.** AI②는 이 절의 v1(`ai2-risk-evidence-v1`)을 더 이상 쓰지 않으며, HW 축소 교량 B2 위험등급용 JSON 계약 v2 초안(`ai2-hw-grade-v2-draft`)을 [INFRIUM/AI-2#27](https://github.com/INFRIUM/AI-2/issues/27)에 공유했다. v2는 `risk_score`(0–100 또는 보류 시 `null`)와 `risk_level`(`NORMAL`~`DANGER`, `HELD`)에 값이 들어오고, 교량별 `display.mode`(`GRADE`/`HOLD`/`DEMO`)와 `demo` 구분이 있다. v1의 "`risk_score`·`risk_level`은 항상 `null`" 검증과 충돌하므로 v1 수신 API로는 v2를 받을 수 없다. 전달 방식과 저장 필드는 BE가 #27 질문에 회신한 뒤 확정하고 v2 수신을 새로 구현한다. 아래는 현재 코드에 남아 있는 v1 기준이다.
+
 ### 6.1 수신 · `POST /api/v1/ai2-analysis-results/ingest/`
 
 `ai2-risk-evidence-v1`은 결과 JSON의 버전 값이며 아래 표는 현재 DRF Serializer가 검증하는 계약이다. `ai1_status`를 제외한 모든 키는 필수다. 허용되는 필드는 명시적 `null`을 보낼 수 있다.
@@ -485,8 +486,8 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 | 저장 기반 | 12개 업무 모델, MySQL 연결 설정, 마이그레이션, CRUD | 개발 MySQL 적용 및 런타임 확인 |
 | HW 수신 | 장치 등록·Bearer 토큰, 14개 필드 검증, 단건·10초 일괄 수신(bulk_create), `event_id` 재전송 200/409, 원본 보존, 조회·`after_id`, 장치 연결 상태, 자동 테스트 | Pi4 송신 모듈과 종단 시험, 서버 부하·AI 지연 측정 후 전송 주기 확정, `event_id` 필수화 시점, 요청 제한(429), 장치 설치 이력, HTTPS 운영 주소 |
 | 센서별 원시 데이터 | `sensor-measurements/` Batch 저장, event 중복 검증, 롤백, 기간 조회 | 원시 파형 계약 확정 시 사용 여부 결정 |
-| AI① | Window·이상 결과 모델과 API, 입력 JSON 보관 필드, Window–HW 계측 연결 | HW 집계값과 학습 특징의 호환성 확인, pull/push 방식과 Window 생성 책임 확정, AI② 자동 호출 |
-| AI② | 계약 검증, 선택적 Window, 품질·근거·원본, 재전송 검사, 조회 필터 | 자동 전송, 동시 재시도, 미매칭 결과 재연결 정책 |
+| AI① | Window·이상 결과 모델과 API, 입력 JSON 보관 필드, Window–HW 계측 연결 | AI①은 HW 원시 파형을 CSV로 직접 받아 BE와 직접 연동하지 않음(PR #7 코멘트). 남은 BE 작업 없음 |
+| AI② | v1 계약 검증, 선택적 Window, 품질·근거·원본, 재전송 검사, 조회 필터 | #27 질문 회신, JSON 계약 v2 수신·저장·조회 구현(`demo` 분리 저장, `HELD`·`null` 보존) |
 | 인증·알림 | 토큰 흐름, 목록·요약·읽음·상태 변경·이력 | 서비스 권한, 위험도 정책 검증, RiskResult 기반 자동 Alert |
 | 데이터 규모와 FE | 인덱스 및 조회 API | 실제 FE/디지털 트윈 연결 검증, 페이지네이션, 다운샘플링, 장기 보관 |
 

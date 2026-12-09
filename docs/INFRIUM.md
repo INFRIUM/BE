@@ -15,29 +15,31 @@ INFRIUM은 시간순으로 계측값을 수집하고, 이상 탐지와 구조 �
 ```mermaid
 flowchart LR
     HW["HW · ESP32(MPU-6050, DS18B20) → Pi4 엣지"] -->|"1초 집계값을 10초마다 일괄 · POST /measurements/batch/"| BE["BE · Django REST Framework / MySQL"]
-    BE -->|"GET /measurements/?after_id= · 자동 수집 후속"| A1["AI① · 특징 추출 / Isolation Forest"]
-    A1 -->|"Window와 AI① 결과 · 자동 호출 후속"| A2["AI② · XGBoost Model C"]
-    A2 -->|"결과 JSON · BE 수신 API 구현, 자동 전송 후속"| BE
+    HW -->|"충격 후 원시 파형 CSV · 직접 전달"| A1["AI① · B2 이상탐지 (자유 진동 고유진동수)"]
+    A1 -->|"AI① 결과 (r = 점수 ÷ 임계값)"| A2["AI② · 위험점수·위험등급"]
+    A2 -->|"결과 JSON 계약 v2 초안 · 전달 방식 미정"| BE
     BE -->|"조회 REST API"| FE["FE · 대시보드 / 3D 디지털 트윈"]
 ```
+
+BE에 저장되는 1초 집계값은 상시 모니터링과 디지털 트윈 표시용이다. AI①의 B2 판정은 충격 후 자유 진동의 원시 파형에서 고유진동수를 구하므로 HW가 AI①에 CSV로 직접 전달하며, AI①은 BE API를 호출하지 않는다(PR #7 AI① 코멘트, 2026-12-09). AI② 결과 형식은 JSON 계약 v2 초안([INFRIUM/AI-2#27](https://github.com/INFRIUM/AI-2/issues/27))으로 바뀔 예정이며, 전달 방식과 저장 필드는 BE·FE 회신 후 확정한다.
 
 | 파트 | 입력 | 처리 | 출력과 연동 상태 |
 | --- | --- | --- | --- |
 | HW | 교량 모형의 진동과 온도 | ESP32가 MPU-6050(±2g, 목표 200Hz)과 DS18B20을 읽어 약 1초 구간을 평균·RMS·Delta Peak로 집계하고 Pi4 엣지 서버가 수신 | `device_id`, `received_at`, 평균 `x/y/z_g`, `temperature_c`, `vibration_rms_g`, 품질 지표. 원시 파형과 계측 시각은 없음. HW 연동 명세 v0.1 기준 BE 수신 API 구현·테스트 완료, Pi4 → BE 송신 모듈은 HW 구현 예정 |
-| AI① | 센서별 시계열 및 Window 범위 | 전처리, 진동 특징 추출, Isolation Forest 기반 이상 탐지 | `anomaly_score`, `anomaly_label`, `model_version`과 AI② 입력. BE에 저장 모델과 CRUD가 있으며 자동 분석 서비스 연동은 후속 |
-| AI② | AI① 결과 및 Window·실험·교량 식별 정보 | XGBoost Model C로 구조 상태 분류, 품질과 판단 근거 구성 | `damage_class`, 확률, `data_quality`, `evidence`, 처리 상태. Django 수신 계약은 코드 확인. 모델 실행과 자동 호출·전송 검증은 후속 |
+| AI① | HW가 직접 전달한 충격 후 원시 파형 CSV (MPU-6050 가속도) | B2: 자유 진동 고유진동수 기반 이상탐지. 사전 데이터로 분석 설정 고정 | 충격 1회마다 `score_ratio`(r), `ai1_model_version`(실측 `1.0`부터, 시연 `demo`), 판정 보류 코드 `hold_code`. BE API는 사용하지 않음 |
+| AI② | AI① 결과 | r에 위험점수(0–100)·위험등급(`NORMAL`~`DANGER`, 보류 `HELD`)과 교량별 표시 모드(`GRADE`/`HOLD`/`DEMO`)를 붙임 | JSON 계약 v2 초안(INFRIUM/AI-2#27). BE에는 이전 v1 수신만 구현되어 있으며 v2 수신·저장은 계약 확정 후 구현 |
 | BE | 원시 계측 배치, AI② 결과 JSON, 사용자 API 요청 | 식별자와 계약 검증, 트랜잭션 저장, 결과 조회, 사용자 토큰 및 알림 상태 관리 | MySQL 레코드와 REST 응답. 자동 Window 생성·분석 호출·위험도 산정은 후속 |
 | FE | 센서, 측정값, AI 결과, 알림 및 사용자 API 응답 | 로그인, 시계열과 상태 표시, 알림 읽음·처리, 3D 센서 위치 표시 | 사용자용 대시보드와 디지털 트윈 설계. FE 실행·표시 검증은 별도 저장소 필요 |
 
-AI①의 이상 점수는 센서 신호의 이상 징후를, AI②의 `NORMAL / D1 / D2 / D3`는 실험 구조 상태를 표현한다. BE의 실험 조건 코드에서 D1은 연결부 풀림, D2는 지지조건 변경, D3는 부재 강성 변경이다. 이 코드와 AI② 라벨의 의미가 동일하게 유지되는지는 모델·실험 데이터 통합 시 확인한다. `risk_score`와 `risk_level`은 검증된 별도 정책을 적용할 때까지 `null`을 유지한다.
+AI② v2 초안에서 `risk_score: null`과 `HELD`는 판정하지 않았다는 뜻이며 0점이나 `NORMAL`로 바꾸지 않는다. `display.mode`가 `HOLD`면 등급 대신 "AI 판정 보류"를 표시하고, `demo: true` 결과는 실측과 섞어 저장·표시하지 않는다. 이전 v1(`ai2-risk-evidence-v1`, `NORMAL / D1 / D2 / D3` 구조 상태 분류, `risk_score` 항상 `null`)은 AI②가 더 이상 쓰지 않는다고 밝혔다. BE의 v1 수신 코드는 v2 구현 전까지 남아 있다.
 
 ## 데이터 라이프사이클
 
 1. 실험 시작 전에 교량, 구조 부재, 센서 및 실험 메타데이터를 등록한다. 센서의 3D 좌표는 모델에서의 위치 표시를 지원한다. 좌표 원점, 단위, 축 방향은 FE와 HW가 통합 시 합의한다.
-2. BE가 장치(ESP32 MAC)를 교량에 등록하고 장치 토큰을 발급한다. ESP32는 1초마다 구간 집계값을 Pi4로 보내고, Pi4는 이를 개별 저장했다가 10초마다 1초 단위 행 10건을 `POST /api/v1/measurements/batch/`로 한 번에 보낸다. 평균을 내지 않으므로 AI가 쓰는 해상도는 1초 그대로다. 이상 이벤트는 `POST /api/v1/measurements/`로 즉시 보낸다. 10초는 초기 기준이며 서버 부하와 AI 분석 지연을 측정한 뒤 확정한다. Django는 토큰·장치·교량 일치와 14개 필드를 검증한 뒤 `DeviceMeasurement`로 저장한다. 일괄 수신은 한 항목이라도 오류면 전체를 거절하고, 이미 저장된 `event_id`는 건너뛰어 재전송 중복을 막는다. 본문이 다른 `event_id`는 `409`다. 기존 센서별 원시 계측 `Measurement`는 `/sensor-measurements/`로 이동해 유지된다.
-3. AI①은 `after_id`로 새 계측을 가져가 분석하고, 사용한 계측을 `AnalysisWindow.device_measurements`로 연결할 수 있다. Window를 누가 언제 만드는지와 자동 수집 방식은 AI 담당과 확정한다.
-4. AI①은 Window의 신호에서 특징을 추출하고 센서별 이상 결과를 만든다. `AnomalyResult`는 Window·센서·모델 버전으로 결과를 추적한다. Window의 `ai1_payload`와 `ai2_request_payload`는 파트 간 JSON을 보존할 수 있다.
-5. AI②는 구조 상태·확률·품질·근거를 결과 JSON으로 제공한다. BE는 `ai2-risk-evidence-v1`을 검증하고, 일치하는 Window가 있으면 연결한다. Window가 없더라도 원본과 결과를 보존한다.
+2. BE가 장치(ESP32 MAC)를 교량에 등록하고 장치 토큰을 발급한다. ESP32는 1초마다 구간 집계값을 Pi4로 보내고, Pi4는 이를 개별 저장했다가 10초마다 1초 단위 행 10건을 `POST /api/v1/measurements/batch/`로 한 번에 보낸다. 평균을 내지 않으므로 1초 해상도가 유지된다. 이상 이벤트는 `POST /api/v1/measurements/`로 즉시 보낸다. 10초는 초기 기준이며 서버 부하와 AI 분석 지연을 측정한 뒤 확정한다. Django는 토큰·장치·교량 일치와 14개 필드를 검증한 뒤 `DeviceMeasurement`로 저장한다. 일괄 수신은 한 항목이라도 오류면 전체를 거절하고, 이미 저장된 `event_id`는 건너뛰어 재전송 중복을 막는다. 본문이 다른 `event_id`는 `409`다. 기존 센서별 원시 계측 `Measurement`는 `/sensor-measurements/`로 이동해 유지된다.
+3. HW는 충격 시험의 원시 파형을 CSV로 AI①에 직접 전달한다. AI①은 B2 이상탐지 결과를 AI②에 넘기며 BE의 계측 API는 사용하지 않는다. BE의 `GET /measurements/?after_id=`와 `AnalysisWindow.device_measurements`는 구현되어 있으나 현재 AI 연동 경로에는 쓰이지 않는다.
+4. AI②는 충격 1회마다 위험점수·위험등급과 교량별 표시 모드를 JSON 계약 v2 초안 형식으로 만든다. 전달 방식(결과 파일, HTTP, 큐)과 판정 시각 기준은 BE가 INFRIUM/AI-2#27에 회신한 뒤 정한다.
+5. BE는 v2 계약이 확정되면 수신·저장 API를 구현한다. 현재 코드에는 v1(`ai2-risk-evidence-v1`) 수신만 있다.
 6. 대시보드는 BE의 계측·센서·AI② 조회 API를 사용한다. 디지털 트윈은 `GET /api/v1/devices/`의 마지막 수신 시각과 `is_stale`로 통신 단절을 구조 이상과 구분해 표시한다. 센서별 그래프는 교량과 시간 구간으로 범위를 좁히고, 디지털 트윈은 센서의 `model_x/y/z`와 부재 정보를 사용한다. Window에 연결되지 않은 분석은 교량별 조회에서 빠지므로 FE 연동에서 별도 처리 기준이 필요하다.
 
 ### 검증된 위험도 정책 적용 이후
