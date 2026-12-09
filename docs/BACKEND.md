@@ -36,6 +36,7 @@ BE/
     ├── management/commands/check_measurements.py  # 1초 기록 누락·중복·지연 점검
     ├── management/commands/issue_service_token.py # AI② 등 서비스 토큰 발급
     ├── management/commands/create_test_impact_event.py # FE 연동용 시험 판정 이벤트
+    ├── management/commands/prune_measurements.py  # 1초 기록 보관 정리 (충격 구간 보존)
     ├── migrations/        # 0001–0010 스키마 이력
     └── tests.py           # HW 수신·조회·장치 상태·권한·알림·명령 테스트
 ```
@@ -412,11 +413,11 @@ Authorization: Token <token>
 
 v2 알림은 이벤트 1건에 1건이다. 같은 `impact_event_id`의 내용은 바뀌지 않으므로(다른 내용은 `409`) 같은 알림의 등급이 올라가거나 읽음이 초기화되는 일은 없고, 더 높은 등급은 새 이벤트의 새 알림으로 온다.
 
-FE 연동 확인용 시험 이벤트는 `python manage.py create_test_impact_event`로 넣는다. 기본은 `BRIDGE_DEV`, `WARNING`, `display.mode: GRADE`로 알림 1건이 생기고, `--bridge-id`, `--level`(`NORMAL`~`DANGER`, `HELD`), `--display HOLD`(알림 없음), `--minutes-ago`를 지원한다. 토큰 확인만 건너뛰고 실제 수신과 같은 코드로 저장하며, `ai1_model=BE_TEST`로 구분한다. `--cleanup`은 시험 이벤트와 연결 알림·처리 이력을 지우고 교량의 마지막 판정을 남은 이벤트 기준으로 다시 맞춘다.
+FE 연동 확인용 시험 이벤트는 `python manage.py create_test_impact_event`로 넣는다. 기본은 `BRIDGE_DEV`, `WARNING`, `display.mode: GRADE`로 알림 1건이 생기고, `--bridge-id`, `--level`(`NORMAL`~`DANGER`, `HELD`), `--display HOLD`(알림 없음), `--minutes-ago`를 지원한다. 토큰 확인만 건너뛰고 실제 수신과 같은 코드로 저장하며, `ai1_model=BE_TEST`로 구분한다. `--cleanup`은 시험 이벤트와 연결 알림·처리 이력을 지우고 교량의 마지막 판정을 남은 이벤트 기준으로 다시 맞춘다. 시험이 남긴 교량 표시 상태(`[BE 시험]`)도 비우며, AI②의 다음 판정 때 다시 채워진다.
 
 알림 목록(`GET /api/v1/alerts/`)은 v2 알림에 `impact_event_id`, `impact_at`, `risk_score`, `display_mode`를 함께 준다(v1 알림은 `null`).
 
-> **v1은 기록용.** AI②는 이 절의 v1(`ai2-risk-evidence-v1`)을 더 이상 쓰지 않으며, HW 축소 교량 B2 위험등급용 JSON 계약 v2 초안(`ai2-hw-grade-v2-draft`)을 [INFRIUM/AI-2#27](https://github.com/INFRIUM/AI-2/issues/27)에 공유했다. v2는 `risk_score`(0–100 또는 보류 시 `null`)와 `risk_level`(`NORMAL`~`DANGER`, `HELD`)에 값이 들어오고, 교량별 `display.mode`(`GRADE`/`HOLD`/`DEMO`)와 `demo` 구분이 있다. v1의 "`risk_score`·`risk_level`은 항상 `null`" 검증과 충돌하므로 v1 수신 API로는 v2를 받을 수 없어 v2는 6.0절의 별도 경로로 받는다. 아래 6.1–6.4는 코드에 남아 있는 v1 기준이며, v1 Ingest는 사용자 토큰이 필요하다(4절).
+> **v1은 기록용.** AI②는 이 절의 v1(`ai2-risk-evidence-v1`)을 더 이상 쓰지 않으며, HW 축소 교량 B2 위험등급용 JSON 계약 v2 초안(`ai2-hw-grade-v2-draft`)을 [INFRIUM/AI-2#27](https://github.com/INFRIUM/AI-2/issues/27)에 공유했다. v2는 `risk_score`(0–100 또는 보류 시 `null`)와 `risk_level`(`NORMAL`~`DANGER`, `HELD`)에 값이 들어오고, 교량별 `display.mode`(`GRADE`/`HOLD`/`DEMO`)와 `demo` 구분이 있다. v1의 "`risk_score`·`risk_level`은 항상 `null`" 검증과 충돌하므로 v1 수신 API로는 v2를 받을 수 없어 v2는 6.0절의 별도 경로로 받는다. 아래 6.1–6.4는 코드에 남아 있는 v1 기준이며, v1 Ingest는 사용자 토큰이 필요하다(4절). FE 코드(`FE-JUNGSU`, `develop`)가 `risk-results`, `analysis-windows`, `anomaly-results` 조회를 쓰고 있어 v1 모델과 API는 최종 발표 이후 FE와 함께 정리한다.
 
 ### 6.1 수신 · `POST /api/v1/ai2-analysis-results/ingest/`
 
@@ -516,9 +517,11 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 
 ## 7. API 검증 현황
 
-`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령, `measured_at` 선택 수신·형식 검증, AI② v2 수신(서비스 토큰, 저장·중복·충돌, `HELD` 점수 규칙, 알림 정책, 교량 식별·시연 분리, `AI_STATUS`, `latest_event` 순서)과 충격 이벤트·전후 1초 기록·수집 상태·교량 AI 상태 조회, 서비스 토큰 발급 명령, 시험 이벤트 명령(알림 생성·`HOLD` 미생성·삭제)이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 111건 통과를 확인했다.
+`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령, `measured_at` 선택 수신·형식 검증, AI② v2 수신(서비스 토큰, 저장·중복·충돌, `HELD` 점수 규칙, 알림 정책, 교량 식별·시연 분리, `AI_STATUS`, `latest_event` 순서)과 충격 이벤트·전후 1초 기록·수집 상태·교량 AI 상태 조회, 서비스 토큰 발급 명령, 시험 이벤트 명령(알림 생성·`HOLD` 미생성·삭제·표시 상태 복구), 1초 기록 보관 정리 명령(보관 기간·충격 구간·`measured_at` 기준)이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 113건 통과를 확인했다.
 
 HW 연속 전송 시험은 `python manage.py check_measurements --bridge-id BRIDGE_DEV --minutes 30`으로 점검한다. 장치별로 `received_at` 순서에서 `uptime_ms` 간격이 기준 주기(중앙값)의 1.5배를 넘으면 누락, `uptime_ms`와 `received_at`이 같은 행이 2건 이상이면 중복, `uptime_ms`가 줄면 재부팅으로 센다. 저장 지연(`ingested_at - received_at`)의 최소·중앙·95%·최대를 함께 출력한다. `--device-id`, `--from/--to`, `--gap-ms`, `--show`를 지원한다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
+
+1초 기록 보관은 `python manage.py prune_measurements`로 정리한다. 시각 기준(`measured_at`, 없으면 `received_at`)이 `MEASUREMENT_RETENTION_HOURS`(기본 24시간)보다 오래된 행을 지우되, 실측 충격 이벤트의 `impact_at` ± `IMPACT_CONTEXT_MINUTES` 구간과 AnalysisWindow(v1)에 연결된 행은 남긴다. `--dry-run`으로 대상 수를 먼저 확인하고 `--hours`로 기간을 바꾼다. 지워진 기록을 HW가 다시 보내면 새 행으로 저장된다.
 
 아래 표는 그 외 기존 API의 수동 재현 시나리오이며 자동 테스트는 없다.
 
@@ -554,7 +557,7 @@ HW 연속 전송 시험은 `python manage.py check_measurements --bridge-id BRID
 | HW 수신 | 장치 등록·Bearer 토큰, 14개 필드 검증, 단건·10초 일괄 수신(bulk_create), `event_id` 재전송 200/409, 원본 보존, 조회·`after_id`, 장치 연결 상태, 자동 테스트 | Pi4 송신 모듈과 종단 시험, 서버 부하·AI 지연 측정 후 전송 주기 확정, `event_id` 필수화 시점, 요청 제한(429), 장치 설치 이력, HTTPS 운영 주소 |
 | 센서별 원시 데이터 | `sensor-measurements/` Batch 저장, event 중복 검증, 롤백, 기간 조회 | 원시 파형 계약 확정 시 사용 여부 결정 |
 | AI① | Window·이상 결과 모델과 API, 입력 JSON 보관 필드, Window–HW 계측 연결 | AI①은 HW 원시 파형을 CSV로 직접 받아 BE와 직접 연동하지 않음(PR #7 코멘트). 남은 BE 작업 없음 |
-| AI② | 계약 v2 수신(`GRADE_EVENT`·`AI_STATUS`, 서비스 토큰, `impact_event_id` 중복·충돌, `HELD`·`null` 보존, 시연 분리), 충격 이벤트·전후 1초 기록·교량 AI 상태 조회, 자동 테스트. v1 수신은 기록용 | AI② 실제 송신 연동 테스트(#27 2–6번), 계약 v2 확정 시 필드 재확인, 1초 기록 정기 삭제(이벤트 구간 보호) |
+| AI② | 계약 v2 수신(`GRADE_EVENT`·`AI_STATUS`, 서비스 토큰, `impact_event_id` 중복·충돌, `HELD`·`null` 보존, 시연 분리), 충격 이벤트·전후 1초 기록·교량 AI 상태 조회, 자동 테스트. v1 수신은 기록용 | AI② 실측 연동(HW → AI① → AI② → BE, #27 7556465513 순서 3–5). 합성 시연은 쓰지 않는다(AI② 공지). 1초 기록 보관 정리는 `prune_measurements`로 구현, 정기 실행 설정은 운영 환경에서 |
 | 인증·알림 | 토큰 흐름, 조회 공개·쓰기 인증, 알림 목록·`after_id`·요약·읽음·상태 변경·이력, 알림 생성·수정·삭제 API 차단, v2 이벤트 알림 자동 생성(실측·`GRADE`·`WARNING`/`DANGER`) | FE 알림 정책 최종 답변(#27 안 A/B) 반영 |
 | 데이터 규모와 FE | 인덱스 및 조회 API | 실제 FE/디지털 트윈 연결 검증, 페이지네이션, 다운샘플링, 장기 보관 |
 

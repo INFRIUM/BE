@@ -1522,6 +1522,7 @@ class AI2GradeEventTests(AI2IngestTestBase):
 
 class AI2BridgeResolutionTests(AI2IngestTestBase):
 
+    @override_settings(AI2_BRIDGE_ID_MAP={})
     def test_real_event_without_bridge_id_needs_map(self):
         event = make_grade_event()
         del event["bridge_id"]
@@ -1801,3 +1802,68 @@ class CreateTestImpactEventCommandTests(TestCase):
     def test_unknown_bridge(self):
         with self.assertRaises(CommandError):
             call_command("create_test_impact_event", "--bridge-id", "NOPE", stdout=io.StringIO())
+
+
+# =========================================================
+# 1초 기록 보관 정리 명령
+# =========================================================
+class PruneMeasurementsTests(DeviceIngestTestBase):
+
+    def save(self, uptime_ms, received_at, measured_at=None):
+        payload = make_payload(uptime_ms=uptime_ms)
+        payload["received_at"] = received_at.isoformat()
+        if measured_at is not None:
+            payload["measured_at"] = measured_at.isoformat()
+        response = self.post(payload)
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def run_prune(self, *args):
+        out = io.StringIO()
+        call_command("prune_measurements", *args, stdout=out)
+        return out.getvalue()
+
+    def test_prune_keeps_recent_and_impact_window(self):
+        now = timezone.now()
+        old = now - timedelta(hours=30)
+        impact_at = old + timedelta(minutes=10)
+
+        self.save(1000, old)                                   # 삭제
+        self.save(2030, impact_at - timedelta(minutes=3))      # 충격 전후 5분: 보존
+        self.save(3060, impact_at + timedelta(minutes=4))      # 보존
+        self.save(4090, now - timedelta(hours=1))              # 보관 기간 안: 보존
+        self.save(5120, old, measured_at=now - timedelta(hours=2))  # measured_at 기준 보존
+
+        ImpactEvent.objects.create(
+            impact_event_id=uuid.uuid4(), bridge=self.bridge, source_bridge="TRUSS",
+            ai1_model="b2", ai1_model_version="v2", impact_at=impact_at,
+            risk_level="HELD", display_mode="HOLD", schema_version="ai2-hw-grade-v2",
+            raw_payload={}, payload_hash="x",
+        )
+        ImpactEvent.objects.create(
+            impact_event_id=uuid.uuid4(), bridge=self.bridge, source_bridge="TRUSS", demo=True,
+            ai1_model="b2", ai1_model_version="v2", impact_at=old,
+            risk_level="HELD", display_mode="DEMO", schema_version="ai2-hw-grade-v2",
+            raw_payload={}, payload_hash="y",
+        )
+
+        output = self.run_prune("--dry-run")
+        self.assertIn("삭제 대상 1행", output)
+        self.assertEqual(DeviceMeasurement.objects.count(), 5)
+
+        self.run_prune()
+        self.assertEqual(DeviceMeasurement.objects.count(), 4)
+        self.assertFalse(DeviceMeasurement.objects.filter(uptime_ms=1000).exists())
+
+
+class CreateTestImpactEventCleanupDisplayTests(TestCase):
+
+    def test_cleanup_clears_test_display_mode(self):
+        bridge = Bridge.objects.create(bridge_id="TRUSS_01", bridge_type="STEEL_TRUSS")
+        call_command("create_test_impact_event", "--bridge-id", "TRUSS_01", stdout=io.StringIO())
+        state = BridgeAIState.objects.get(bridge=bridge)
+        self.assertEqual(state.display_mode, "GRADE")
+
+        call_command("create_test_impact_event", "--cleanup", stdout=io.StringIO())
+        state.refresh_from_db()
+        self.assertEqual(state.display_mode, "")
+        self.assertEqual(state.display_text, "")

@@ -133,15 +133,24 @@ class Command(BaseCommand):
         alert_count, _ = Alert.objects.filter(impact_event__in=events).delete()
         event_count, _ = events.delete()
 
-        # 마지막 판정을 남은 실제 이벤트 기준으로 다시 맞춘다.
+        # 마지막 판정과 표시 상태를 남은 실제 이벤트 기준으로 다시 맞춘다.
+        # 남은 이벤트가 없으면 표시 상태를 비운다(AI②의 다음 판정 때 다시 채워짐).
         for state in BridgeAIState.objects.filter(bridge_id__in=bridge_pks):
-            state.latest_event = (
+            latest = (
                 ImpactEvent.objects
                 .filter(bridge_id=state.bridge_id)
                 .order_by("-impact_at", "-id")
                 .first()
             )
-            state.save(update_fields=["latest_event", "updated_at"])
+            state.latest_event = latest
+
+            if state.display_text.startswith("[BE 시험]"):
+                state.display_mode = latest.display_mode if latest else ""
+                state.display_text = ""
+
+            state.save(
+                update_fields=["latest_event", "display_mode", "display_text", "updated_at"]
+            )
 
         self.stdout.write(
             self.style.SUCCESS(

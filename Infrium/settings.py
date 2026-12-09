@@ -230,3 +230,9 @@ IMPACT_CONTEXT_MINUTES = int(
 IMPACT_COLLECTION_GRACE_MINUTES = int(
     os.getenv("IMPACT_COLLECTION_GRACE_MINUTES", "10")
 )
+
+# HW 1초 기록 보관 기간(시간). prune_measurements가 이보다 오래된 행을 지운다
+# (충격 이벤트 전후 구간은 보존)
+MEASUREMENT_RETENTION_HOURS = int(
+    os.getenv("MEASUREMENT_RETENTION_HOURS", "24")
+)
