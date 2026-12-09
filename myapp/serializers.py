@@ -20,6 +20,8 @@ from .models import (
     Alert,
     AlertStatusHistory,
     OperationLog,
+    ImpactEvent,
+    BridgeAIState,
 )
 
 User = get_user_model()
@@ -786,6 +788,30 @@ class AlertSerializer(serializers.ModelSerializer):
         read_only=True,
     )
 
+    # AI② v2 충격 이벤트 알림이면 이벤트 요약. v1 알림은 null
+    impact_event_id = serializers.SerializerMethodField()
+    impact_at = serializers.SerializerMethodField()
+    risk_score = serializers.SerializerMethodField()
+    display_mode = serializers.SerializerMethodField()
+
+    def _event_value(self, alert, name):
+        event = alert.impact_event
+        return None if event is None else getattr(event, name)
+
+    def get_impact_event_id(self, alert):
+        value = self._event_value(alert, "impact_event_id")
+        return None if value is None else str(value)
+
+    def get_impact_at(self, alert):
+        value = self._event_value(alert, "impact_at")
+        return None if value is None else serializers.DateTimeField().to_representation(value)
+
+    def get_risk_score(self, alert):
+        return self._event_value(alert, "risk_score")
+
+    def get_display_mode(self, alert):
+        return self._event_value(alert, "display_mode")
+
     class Meta:
         model = Alert
         fields = "__all__"
@@ -822,3 +848,139 @@ class OperationLogSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "occurred_at",
         ]
+
+# =========================================================
+# 충격 이상 이벤트 (AI② 계약 v2)
+# =========================================================
+IMPACT_EVENT_FIELDS = [
+    "id",
+    "impact_event_id",
+    "bridge_id",
+    "source_bridge",
+    "demo",
+    "ai1_model",
+    "ai1_model_version",
+    "impact_at",
+    "judged_at",
+    "graded_at",
+    "backend_received_at",
+    "score_ratio",
+    "risk_score",
+    "risk_level",
+    "risk_level_ko",
+    "hold_code",
+    "hold_reason",
+    "reason",
+    "display_mode",
+    "indicators",
+]
+
+
+class ImpactEventSummarySerializer(serializers.ModelSerializer):
+    """교량 상태의 latest_event 등 짧은 표시용."""
+
+    class Meta:
+        model = ImpactEvent
+        fields = [
+            "impact_event_id",
+            "impact_at",
+            "risk_level",
+            "risk_level_ko",
+            "risk_score",
+            "hold_code",
+            "display_mode",
+        ]
+        read_only_fields = fields
+
+
+class ImpactEventSerializer(serializers.ModelSerializer):
+    bridge_id = serializers.CharField(
+        source="bridge.bridge_id",
+        read_only=True,
+    )
+
+    alert = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ImpactEvent
+        fields = IMPACT_EVENT_FIELDS + ["alert"]
+        read_only_fields = fields
+
+    def get_alert(self, event):
+        alert = getattr(event, "alert", None)
+
+        if alert is None:
+            return None
+
+        return {
+            "id": alert.id,
+            "alert_id": str(alert.alert_id),
+            "status": alert.status,
+            "is_read": alert.is_read,
+        }
+
+
+class ImpactEventDetailSerializer(ImpactEventSerializer):
+    # 충격 전후 1초 기록 수집 상태 (뷰에서 context["impact_context"]로 계산)
+    context = serializers.SerializerMethodField()
+
+    class Meta(ImpactEventSerializer.Meta):
+        fields = IMPACT_EVENT_FIELDS + ["alert", "context", "raw_payload"]
+        read_only_fields = fields
+
+    def get_context(self, event):
+        return self.context.get("impact_context")
+
+
+# =========================================================
+# 교량별 AI 상태
+# =========================================================
+class BridgeAIStateSerializer(serializers.ModelSerializer):
+    bridge_id = serializers.CharField(
+        source="bridge.bridge_id",
+        read_only=True,
+    )
+
+    models = serializers.JSONField(
+        source="models_state",
+        read_only=True,
+    )
+
+    seconds_since_ai_status = serializers.SerializerMethodField()
+    is_ai_stale = serializers.SerializerMethodField()
+    latest_event = ImpactEventSummarySerializer(read_only=True)
+
+    class Meta:
+        model = BridgeAIState
+        fields = [
+            "bridge_id",
+            "ai_status_at",
+            "ai1_state",
+            "seconds_since_ai_status",
+            "is_ai_stale",
+            "display_mode",
+            "display_text",
+            "models",
+            "latest_event",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+    def get_seconds_since_ai_status(self, state):
+        if state.ai_status_at is None:
+            return None
+
+        now = self.context.get("now") or timezone.now()
+        return round((now - state.ai_status_at).total_seconds(), 1)
+
+    def get_is_ai_stale(self, state):
+        seconds = self.get_seconds_since_ai_status(state)
+
+        if seconds is None:
+            return True
+
+        stale_after = self.context.get(
+            "stale_after",
+            settings.AI_STATUS_STALE_AFTER_SECONDS,
+        )
+        return seconds > stale_after

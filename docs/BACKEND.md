@@ -29,10 +29,13 @@ BE/
     ├── serializers.py     # CRUD, 인증, AI② 계약 검증
     ├── views.py           # HW 수신·배치·필터·상태 변경·AI② 저장
     ├── device_ingest.py   # HW 수신 본문 검증, 장치 토큰 해시
+    ├── ai2_ingest.py      # AI② 계약 v2 메시지 검증
+    ├── impact_views.py    # AI② v2 수신, 충격 이벤트·교량 AI 상태 조회
     ├── urls.py            # DefaultRouter, 인증 라우트
     ├── management/commands/register_device.py     # 장치 등록·토큰 발급
     ├── management/commands/check_measurements.py  # 1초 기록 누락·중복·지연 점검
-    ├── migrations/        # 0001–0008 스키마 이력
+    ├── management/commands/issue_service_token.py # AI② 등 서비스 토큰 발급
+    ├── migrations/        # 0001–0009 스키마 이력
     └── tests.py           # HW 수신·조회·장치 상태·권한·알림·명령 테스트
 ```
 
@@ -159,7 +162,15 @@ erDiagram
 
 ### 2.11 Alert · `alerts`
 
-`alert_id`는 공개 UUID이며 별도 정수 PK가 있다. `bridge`, `risk_result`(필수 OneToOne), `risk_level`, `recommendation`, `status`, `occurred_at`, `resolved_at`, `is_read`, `read_at`을 저장한다. 위험 결과 하나에 최대 하나의 알림을 연결할 수 있다. 읽음은 현재 Alert 자체에 기록되는 공용 상태다. `(bridge, occurred_at)`, `(risk_level, status)`로 인덱싱한다.
+`alert_id`는 공개 UUID이며 별도 정수 PK가 있다. `bridge`, `risk_result`(v1 위험 결과, 선택 OneToOne), `impact_event`(v2 충격 이벤트, 선택 OneToOne, PROTECT), `risk_level`, `recommendation`, `status`, `occurred_at`, `resolved_at`, `is_read`, `read_at`을 저장한다. 위험 결과 또는 충격 이벤트 하나에 최대 하나의 알림을 연결할 수 있다. 읽음은 현재 Alert 자체에 기록되는 공용 상태다. `(bridge, occurred_at)`, `(risk_level, status)`로 인덱싱한다.
+
+### 2.11.1 ImpactEvent · `impact_events`, BridgeAIState · `bridge_ai_states`, ServiceToken · `service_tokens`
+
+`ImpactEvent`는 AI② 계약 v2의 충격 1회 판정이다. `impact_event_id`(Pi4 생성 UUID, 고유)가 HW → AI① → AI② → BE 전 구간의 키다. `bridge`(PROTECT), `source_bridge`(AI가 보낸 `BOX`/`TRUSS`), `demo`, `ai1_model`, `ai1_model_version`, `impact_at`(Pi4 UTC 충격 시각), `judged_at`, `graded_at`, `score_ratio`, `risk_score`(0–100, `HELD`이면 `NULL`), `risk_level`(`NORMAL`~`DANGER`, `HELD`), `risk_level_ko`, `hold_code`, `hold_reason`, `reason`, `display_mode`(받을 때 교량 표시 모드), `indicators`(AI① `ind_*`), `schema_version`, `raw_payload`(요청 전체), `payload_hash`(이벤트 항목의 정렬 JSON SHA-256), `backend_received_at`을 저장한다. DB 제약으로 점수 범위와 "`HELD`이면 점수 `NULL`"을 강제한다. `(bridge, impact_at)`, `(demo, impact_at)` 인덱스가 있다.
+
+`BridgeAIState`는 교량별 1행이다. `ai_status_at`·`ai1_state`(AI_STATUS로 갱신, 기록을 쌓지 않음), `display_mode`·`display_text`·`models_state`(GRADE_EVENT의 `bridges[]`로 갱신), `latest_event`(`impact_at`이 가장 늦은 이벤트)를 가진다.
+
+`ServiceToken`은 외부 서비스 수신 토큰이다. `name`(예: `AI2`), `token_hash`(SHA-256), `is_active`, `issued_at`을 저장하며 원문은 `python manage.py issue_service_token --name AI2` 실행 때 한 번만 출력된다. 다시 발급하면 기존 토큰은 무효가 되고 `--deactivate`로 수신을 막는다.
 
 ### 2.12 AlertStatusHistory · `alert_status_history`
 
@@ -177,11 +188,11 @@ flowchart LR
     PI -->|"10초마다 POST /measurements/batch/ · 이벤트는 POST /measurements/"| BE["BE · DeviceMeasurement"]
     ESP -->|"충격 후 원시 파형 CSV · 직접 전달"| A1["AI① · B2"]
     A1 --> A2["AI②"]
-    A2 -->|"결과 JSON v2 초안 · 전달 방식 미정"| BE
+    A2 -->|"POST /ai2-hw-grades/ingest/ · 계약 v2"| BE
     BE -->|"GET /measurements/ · /devices/ · AI② 결과"| FE["FE · 대시보드 / DT"]
 ```
 
-BE의 1초 집계값은 상시 모니터링과 디지털 트윈 표시용이다. AI①의 B2 판정에는 원시 파형이 필요하므로 HW가 AI①에 CSV로 직접 전달하고, AI①은 BE 계측 API를 호출하지 않는다(PR #7 AI① 코멘트, 2026-12-09). AI② 결과는 JSON 계약 v2 초안(INFRIUM/AI-2#27)으로 바뀔 예정이며 6절의 v1 수신은 v2 구현 전까지 남아 있다.
+BE의 1초 집계값은 상시 모니터링과 디지털 트윈 표시용이다. AI①의 B2 판정에는 원시 파형이 필요하므로 HW가 AI①에 CSV로 직접 전달하고, AI①은 BE 계측 API를 호출하지 않는다(PR #7 AI① 코멘트, 2026-12-09). AI② 결과는 JSON 계약 v2(INFRIUM/AI-2#27)로 `POST /api/v1/ai2-hw-grades/ingest/`에 받는다(6.0절). 6절의 v1 수신은 기록용으로 남아 있다.
 
 ### 3.1 HW 수신 · `POST /api/v1/measurements/`
 
@@ -338,8 +349,9 @@ Authorization: Token <token>
 | 조회(`GET`·`HEAD`·`OPTIONS`) | 인증 없이 허용 |
 | 생성·수정·삭제, 알림 읽음·상태 변경, AI② v1 Ingest | 사용자 토큰 필요 (`Authorization: Token <토큰>`). 없으면 `401` |
 | HW 수신 `POST /api/v1/measurements/`, `/batch/` | 사용자 토큰이 아니라 장치 토큰(`Authorization: Bearer <토큰>`)으로 뷰에서 인증(3.1절) |
+| AI② v2 수신 `POST /api/v1/ai2-hw-grades/ingest/` | 서비스 토큰(`Authorization: Bearer <토큰>`, `ServiceToken`)으로 뷰에서 인증(6.0절) |
 
-익명 사용자가 읽기 전용 경로에 쓰기 요청을 보내면 권한 검사가 먼저 실패해 `405` 대신 `401`을 받는다. 조회 공개와 AI② 전용 서비스 자격 증명은 v2 Ingest 구현과 함께 다시 정한다.
+익명 사용자가 읽기 전용 경로에 쓰기 요청을 보내면 권한 검사가 먼저 실패해 `405` 대신 `401`을 받는다.
 
 ## 5. Alert API와 처리 이력
 
@@ -363,7 +375,43 @@ Authorization: Token <token>
 
 ## 6. AI② → BE 계약
 
-> **v2로 교체 예정.** AI②는 이 절의 v1(`ai2-risk-evidence-v1`)을 더 이상 쓰지 않으며, HW 축소 교량 B2 위험등급용 JSON 계약 v2 초안(`ai2-hw-grade-v2-draft`)을 [INFRIUM/AI-2#27](https://github.com/INFRIUM/AI-2/issues/27)에 공유했다. v2는 `risk_score`(0–100 또는 보류 시 `null`)와 `risk_level`(`NORMAL`~`DANGER`, `HELD`)에 값이 들어오고, 교량별 `display.mode`(`GRADE`/`HOLD`/`DEMO`)와 `demo` 구분이 있다. v1의 "`risk_score`·`risk_level`은 항상 `null`" 검증과 충돌하므로 v1 수신 API로는 v2를 받을 수 없다. 전달 방식과 저장 필드는 BE가 #27 질문에 회신한 뒤 확정하고 v2 수신을 새로 구현한다. 아래는 현재 코드에 남아 있는 v1 기준이다.
+### 6.0 계약 v2 수신 (현행) · `POST /api/v1/ai2-hw-grades/ingest/`
+
+기준은 [INFRIUM/AI-2#27](https://github.com/INFRIUM/AI-2/issues/27)의 AI② 수정안(3-3·3-4절)과 BE 회신이다. 헤더는 `Authorization: Bearer <서비스 토큰>`이다. 최상위는 `schema_version`(`ai2-hw-grade-v2`로 시작), `message_type`(`GRADE_EVENT`/`AI_STATUS`), `demo`(boolean), `bridges[]`, `events[]`이며 그 밖의 키(`provenance` 등)는 `raw_payload`에 보존한다.
+
+| 메시지 | 처리 |
+| --- | --- |
+| `GRADE_EVENT` | `events[]` 1건 이상(최대 `AI2_INGEST_MAX_EVENTS`, 기본 500). 이벤트를 저장하고, `bridges[]`의 `display`·`models`로 교량 상태를 갱신하며, `impact_at`이 더 늦을 때만 `latest_event`를 바꾼다. |
+| `AI_STATUS` | `events`는 비어 있어야 한다. 교량별 `ai_status_at`·`ai1_state`만 갱신하고 기록을 쌓지 않는다. 더 이른 `ai_status_at`은 무시한다. 응답 `200`과 `updated_count`. |
+
+이벤트 필드: 필수 `impact_event_id`(UUID), `bridge`, `ai1_model`, `ai1_model_version`, `impact_at`(시간대 포함), `risk_level`, 그리고 `risk_level`이 `HELD`가 아니면 `risk_score`(0–100 숫자). `HELD`이면 `risk_score`는 `null`이어야 한다. 선택 `bridge_id`, `judged_at`, `graded_at`, `score_ratio`, `risk_level_ko`, `hold_code`, `hold_reason`, `reason`, `ind_*`(숫자 또는 `null`, `indicators`에 저장). 문자열 숫자와 boolean은 숫자로 받지 않는다.
+
+교량 식별: 실측은 `bridge_id` → 없으면 `AI2_BRIDGE_ID_MAP`(예: `BOX=BRIDGE_DEV`) → 둘 다 없거나 등록되지 않은 교량이면 `400 UNKNOWN_BRIDGE`. `demo: true`는 `bridge_id`와 관계없이 시연 전용 교량(`DEMO_BOX`, `DEMO_TRUSS`)에 저장하며 처음 받을 때 만든다.
+
+| 경우 | 응답 |
+| --- | --- |
+| 새 이벤트가 1건 이상 | `201`, `received_count`, `created_count`, `duplicate_count`, `alert_count` |
+| 모두 같은 키 + 같은 내용 | `200`, `created_count: 0` |
+| 같은 키 + 다른 내용 | `409 EVENT_CONFLICT`, `errors.impact_event_ids`. 요청 전체를 저장하지 않음 |
+| 형식 오류 | `400 VALIDATION_ERROR`, 필드별 `errors`(예: `events[0].risk_score`) |
+| 토큰 없음·불일치·비활성 | `401` |
+
+이벤트의 `display_mode`는 같은 요청의 `bridges[].display.mode` → 교량의 현재 표시 모드 → 기본값(실측 `HOLD`, 시연 `DEMO`) 순으로 정한다. 알림은 `demo: false`, `display_mode: GRADE`, `risk_level`이 `WARNING`·`DANGER`인 새 이벤트에만 만든다(검증 전 `HOLD` 판정은 알림 없음, #27 안 A).
+
+조회 API:
+
+| 요청 | 동작 |
+| --- | --- |
+| `GET /api/v1/impact-events/` | `-impact_at` 순. `demo`(기본 `false`, `true`, `all`), `bridge_id`, `risk_level`, `from/to`(`impact_at`), `after_id`(id 오름차순), `limit`(기본 200, 최대 1000). 각 항목에 `alert` 요약(`id`, `alert_id`, `status`, `is_read`) |
+| `GET /api/v1/impact-events/{impact_event_id}/` | 단건 + `raw_payload` + `context` |
+| `GET /api/v1/impact-events/{impact_event_id}/measurements/` | `impact_at` ± `IMPACT_CONTEXT_MINUTES`(기본 5분)의 1초 기록. 시간 기준은 `measured_at`, 없으면 `received_at`. 조회 때마다 시간 범위로 찾으므로 늦게 도착한 기록도 포함한다. 시연은 빈 배열 |
+| `GET /api/v1/bridge-ai-status/` | 교량별 `ai_status_at`, `ai1_state`, `seconds_since_ai_status`, `is_ai_stale`(`stale_after`, 기본 60초. 상태를 받은 적 없으면 `true`), `display_mode`, `display_text`, `models`, `latest_event`. `demo`, `bridge_id` 필터 |
+
+`context`는 `window_from`, `window_to`, `time_basis`, `received_rows`, `collection_status`다. `collection_status`는 구간 끝 이후 기록이 도착했으면 `COMPLETE`, 아직이면 `COLLECTING`, 구간 끝 + `IMPACT_COLLECTION_GRACE_MINUTES`(기본 10분)가 지나도 완료되지 않으면 `INCOMPLETE`, 시연이면 `NOT_APPLICABLE`이다. 행 개수가 아니라 구간 끝 이후 기록 도착 여부로 판단하므로 중간 누락이 있어도 `COLLECTING`에 머물지 않는다.
+
+알림 목록(`GET /api/v1/alerts/`)은 v2 알림에 `impact_event_id`, `impact_at`, `risk_score`, `display_mode`를 함께 준다(v1 알림은 `null`).
+
+> **v1은 기록용.** AI②는 이 절의 v1(`ai2-risk-evidence-v1`)을 더 이상 쓰지 않으며, HW 축소 교량 B2 위험등급용 JSON 계약 v2 초안(`ai2-hw-grade-v2-draft`)을 [INFRIUM/AI-2#27](https://github.com/INFRIUM/AI-2/issues/27)에 공유했다. v2는 `risk_score`(0–100 또는 보류 시 `null`)와 `risk_level`(`NORMAL`~`DANGER`, `HELD`)에 값이 들어오고, 교량별 `display.mode`(`GRADE`/`HOLD`/`DEMO`)와 `demo` 구분이 있다. v1의 "`risk_score`·`risk_level`은 항상 `null`" 검증과 충돌하므로 v1 수신 API로는 v2를 받을 수 없어 v2는 6.0절의 별도 경로로 받는다. 아래 6.1–6.4는 코드에 남아 있는 v1 기준이며, v1 Ingest는 사용자 토큰이 필요하다(4절).
 
 ### 6.1 수신 · `POST /api/v1/ai2-analysis-results/ingest/`
 
@@ -463,7 +511,7 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 
 ## 7. API 검증 현황
 
-`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령, `measured_at` 선택 수신·형식 검증이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 77건 통과를 확인했다.
+`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령, `measured_at` 선택 수신·형식 검증, AI② v2 수신(서비스 토큰, 저장·중복·충돌, `HELD` 점수 규칙, 알림 정책, 교량 식별·시연 분리, `AI_STATUS`, `latest_event` 순서)과 충격 이벤트·전후 1초 기록·수집 상태·교량 AI 상태 조회, 서비스 토큰 발급 명령이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 106건 통과를 확인했다.
 
 HW 연속 전송 시험은 `python manage.py check_measurements --bridge-id BRIDGE_DEV --minutes 30`으로 점검한다. 장치별로 `received_at` 순서에서 `uptime_ms` 간격이 기준 주기(중앙값)의 1.5배를 넘으면 누락, `uptime_ms`와 `received_at`이 같은 행이 2건 이상이면 중복, `uptime_ms`가 줄면 재부팅으로 센다. 저장 지연(`ingested_at - received_at`)의 최소·중앙·95%·최대를 함께 출력한다. `--device-id`, `--from/--to`, `--gap-ms`, `--show`를 지원한다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
 
@@ -501,8 +549,8 @@ HW 연속 전송 시험은 `python manage.py check_measurements --bridge-id BRID
 | HW 수신 | 장치 등록·Bearer 토큰, 14개 필드 검증, 단건·10초 일괄 수신(bulk_create), `event_id` 재전송 200/409, 원본 보존, 조회·`after_id`, 장치 연결 상태, 자동 테스트 | Pi4 송신 모듈과 종단 시험, 서버 부하·AI 지연 측정 후 전송 주기 확정, `event_id` 필수화 시점, 요청 제한(429), 장치 설치 이력, HTTPS 운영 주소 |
 | 센서별 원시 데이터 | `sensor-measurements/` Batch 저장, event 중복 검증, 롤백, 기간 조회 | 원시 파형 계약 확정 시 사용 여부 결정 |
 | AI① | Window·이상 결과 모델과 API, 입력 JSON 보관 필드, Window–HW 계측 연결 | AI①은 HW 원시 파형을 CSV로 직접 받아 BE와 직접 연동하지 않음(PR #7 코멘트). 남은 BE 작업 없음 |
-| AI② | v1 계약 검증, 선택적 Window, 품질·근거·원본, 재전송 검사, 조회 필터 | #27 질문 회신, JSON 계약 v2 수신·저장·조회 구현(`demo` 분리 저장, `HELD`·`null` 보존) |
-| 인증·알림 | 토큰 흐름, 조회 공개·쓰기 인증, 알림 목록·`after_id`·요약·읽음·상태 변경·이력, 알림 생성·수정·삭제 API 차단 | AI② 서비스 자격 증명, 알림을 v2 이상 이벤트에 연결(`WARNING`·`DANGER`만 생성) |
+| AI② | 계약 v2 수신(`GRADE_EVENT`·`AI_STATUS`, 서비스 토큰, `impact_event_id` 중복·충돌, `HELD`·`null` 보존, 시연 분리), 충격 이벤트·전후 1초 기록·교량 AI 상태 조회, 자동 테스트. v1 수신은 기록용 | AI② 실제 송신 연동 테스트(#27 2–6번), 계약 v2 확정 시 필드 재확인, 1초 기록 정기 삭제(이벤트 구간 보호) |
+| 인증·알림 | 토큰 흐름, 조회 공개·쓰기 인증, 알림 목록·`after_id`·요약·읽음·상태 변경·이력, 알림 생성·수정·삭제 API 차단, v2 이벤트 알림 자동 생성(실측·`GRADE`·`WARNING`/`DANGER`) | FE 알림 정책 최종 답변(#27 안 A/B) 반영 |
 | 데이터 규모와 FE | 인덱스 및 조회 API | 실제 FE/디지털 트윈 연결 검증, 페이지네이션, 다운샘플링, 장기 보관 |
 
 개발 우선순위는 **MySQL에서 API 검증 → 외부 연동 권한과 식별자 확정 → ESP32·Window·AI①·AI②·FE 통합 → RiskScore/RiskLevel 검증과 자동 알림 → 부하 측정 기반 최적화** 순으로 제안한다. 고주파 계측은 초당 입력 건수, 배치 지연, 재전송률, 시계열 응답 크기를 측정한 뒤 삽입 방식·페이지 크기·시각화 샘플링·원본 보존 기간을 정한다. 전체 구현률은 파트별 실행 검증 기준이 확정된 뒤 계산한다.

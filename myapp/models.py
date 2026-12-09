@@ -1253,6 +1253,279 @@ class AI2AnalysisResult(models.Model):
 
 
 # =========================================================
+# 8-1. 외부 서비스 토큰
+#
+# AI② → BE 수신(POST /api/v1/ai2-hw-grades/ingest/) 인증용.
+# 장치 토큰과 같이 SHA-256 해시만 저장하고 원문은 발급 때 한 번만 보여 준다.
+# 발급: python manage.py issue_service_token --name AI2
+# =========================================================
+class ServiceToken(models.Model):
+    id = models.BigAutoField(
+        primary_key=True,
+    )
+
+    name = models.CharField(
+        max_length=50,
+        unique=True,
+    )
+
+    token_hash = models.CharField(
+        max_length=64,
+        db_index=True,
+        editable=False,
+    )
+
+    is_active = models.BooleanField(
+        default=True,
+    )
+
+    issued_at = models.DateTimeField()
+
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    class Meta:
+        db_table = "service_tokens"
+        ordering = ["name"]
+
+    def __str__(self):
+        return f"{self.name} (active={self.is_active})"
+
+
+# =========================================================
+# 8-2. 충격 이상 이벤트 (AI② 계약 v2 GRADE_EVENT)
+#
+# 충격 1회 = 1행. impact_event_id(Pi4 생성 UUID)가 HW → AI① → AI② → BE
+# 전 구간의 키다. 같은 키 + 같은 내용은 중복, 다른 내용은 충돌(409).
+#
+# - impact_at: 실제 충격 시각 (Pi4 UTC)
+# - risk_level HELD이면 risk_score는 NULL (0으로 바꾸지 않음)
+# - display_mode: 받을 때 교량의 표시 모드 (GRADE/HOLD/DEMO)
+# - demo: 합성 시연. 실측과 섞어 조회하지 않는다.
+# =========================================================
+class ImpactRiskLevel(models.TextChoices):
+    NORMAL = "NORMAL", "정상"
+    CAUTION = "CAUTION", "주의"
+    WARNING = "WARNING", "경고"
+    DANGER = "DANGER", "위험"
+    HELD = "HELD", "판정 보류"
+
+
+class DisplayMode(models.TextChoices):
+    GRADE = "GRADE", "등급 표시"
+    HOLD = "HOLD", "AI 판정 보류"
+    DEMO = "DEMO", "합성 시연"
+
+
+class ImpactEvent(models.Model):
+    id = models.BigAutoField(
+        primary_key=True,
+    )
+
+    impact_event_id = models.UUIDField(
+        unique=True,
+    )
+
+    bridge = models.ForeignKey(
+        Bridge,
+        on_delete=models.PROTECT,
+        related_name="impact_events",
+    )
+
+    # AI①·AI②가 보낸 교량 구분 (BOX / TRUSS)
+    source_bridge = models.CharField(
+        max_length=30,
+    )
+
+    demo = models.BooleanField(
+        default=False,
+        db_index=True,
+    )
+
+    ai1_model = models.CharField(
+        max_length=100,
+    )
+
+    ai1_model_version = models.CharField(
+        max_length=50,
+    )
+
+    impact_at = models.DateTimeField()
+
+    judged_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    graded_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    score_ratio = models.FloatField(
+        null=True,
+        blank=True,
+    )
+
+    risk_score = models.FloatField(
+        null=True,
+        blank=True,
+        validators=[
+            MinValueValidator(0),
+            MaxValueValidator(100),
+        ],
+    )
+
+    risk_level = models.CharField(
+        max_length=20,
+        choices=ImpactRiskLevel.choices,
+    )
+
+    risk_level_ko = models.CharField(
+        max_length=20,
+        blank=True,
+    )
+
+    hold_code = models.CharField(
+        max_length=200,
+        blank=True,
+    )
+
+    hold_reason = models.TextField(
+        blank=True,
+    )
+
+    reason = models.TextField(
+        blank=True,
+    )
+
+    display_mode = models.CharField(
+        max_length=10,
+        choices=DisplayMode.choices,
+    )
+
+    # AI① 지표 (ind_f1_hz 등). 상세 화면용 선택 값
+    indicators = models.JSONField(
+        default=dict,
+        blank=True,
+    )
+
+    schema_version = models.CharField(
+        max_length=50,
+    )
+
+    # 이 이벤트가 담긴 요청 원본 전체
+    raw_payload = models.JSONField()
+
+    # 이벤트 객체(events[] 한 항목)의 정렬 JSON SHA-256. 재전송 비교용
+    payload_hash = models.CharField(
+        max_length=64,
+    )
+
+    backend_received_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    class Meta:
+        db_table = "impact_events"
+
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(risk_score__isnull=True)
+                    | Q(risk_score__gte=0, risk_score__lte=100)
+                ),
+                name="impact_risk_score_between_0_100",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~Q(risk_level="HELD")
+                    | Q(risk_score__isnull=True)
+                ),
+                name="impact_held_has_no_score",
+            ),
+        ]
+
+        indexes = [
+            models.Index(
+                fields=["bridge", "impact_at"]
+            ),
+            models.Index(
+                fields=["demo", "impact_at"]
+            ),
+        ]
+
+        ordering = ["-impact_at", "-id"]
+
+    def __str__(self):
+        return f"{self.impact_event_id} {self.risk_level}"
+
+
+# =========================================================
+# 8-3. 교량별 AI 상태
+#
+# - ai_status_at·ai1_state: AI_STATUS(10초)로 갱신. 기록을 쌓지 않는다.
+# - display_mode·display_text·models: GRADE_EVENT의 bridges[]로 갱신
+# - latest_event: impact_at이 가장 늦은 이벤트 (도착 순서 아님)
+# =========================================================
+class BridgeAIState(models.Model):
+    id = models.BigAutoField(
+        primary_key=True,
+    )
+
+    bridge = models.OneToOneField(
+        Bridge,
+        on_delete=models.CASCADE,
+        related_name="ai_state",
+    )
+
+    ai_status_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    ai1_state = models.CharField(
+        max_length=30,
+        blank=True,
+    )
+
+    display_mode = models.CharField(
+        max_length=10,
+        choices=DisplayMode.choices,
+        blank=True,
+    )
+
+    display_text = models.CharField(
+        max_length=200,
+        blank=True,
+    )
+
+    models_state = models.JSONField(
+        default=list,
+        blank=True,
+    )
+
+    latest_event = models.ForeignKey(
+        ImpactEvent,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+
+    updated_at = models.DateTimeField(
+        auto_now=True,
+    )
+
+    class Meta:
+        db_table = "bridge_ai_states"
+
+    def __str__(self):
+        return f"{self.bridge_id} {self.display_mode or '-'}"
+
+
+# =========================================================
 # 9. 위험 알림
 #
 # D23 alert_id
@@ -1275,10 +1548,22 @@ class Alert(models.Model):
 
     # 같은 분석 결과를 반복 수신해도
     # 같은 알림을 중복 생성하지 않음
+    # 기존 v1 위험 결과 연결 (v2 이벤트 알림에는 없음)
     risk_result = models.OneToOneField(
         RiskResult,
         on_delete=models.CASCADE,
         related_name="alert",
+        null=True,
+        blank=True,
+    )
+
+    # AI② v2 충격 이벤트 알림. 이벤트 1건에 알림 최대 1건
+    impact_event = models.OneToOneField(
+        ImpactEvent,
+        on_delete=models.PROTECT,
+        related_name="alert",
+        null=True,
+        blank=True,
     )
 
     risk_level = models.CharField(

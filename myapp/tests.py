@@ -25,6 +25,9 @@ from .models import (
     AlertStatusHistory,
     AnalysisWindow,
     Bridge,
+    BridgeAIState,
+    ImpactEvent,
+    ServiceToken,
     Device,
     DeviceMeasurement,
     Measurement,
@@ -1208,3 +1211,518 @@ class MeasuredAtTests(DeviceIngestTestBase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("items[1].measured_at", response.data["errors"])
         self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+
+# =========================================================
+# AI② 계약 v2: 충격 이벤트 수신 (POST /api/v1/ai2-hw-grades/ingest/)
+# =========================================================
+AI2_INGEST_URL = "/api/v1/ai2-hw-grades/ingest/"
+IMPACT_EVENTS_URL = "/api/v1/impact-events/"
+BRIDGE_AI_STATUS_URL = "/api/v1/bridge-ai-status/"
+
+
+def make_grade_event(
+    impact_event_id=None,
+    impact_at="2026-12-15T05:12:30.123Z",
+    risk_level="WARNING",
+    risk_score=62.4,
+    **overrides,
+):
+    event = {
+        "impact_event_id": impact_event_id or str(uuid.uuid4()),
+        "bridge": "TRUSS",
+        "bridge_id": "BRIDGE_DEV",
+        "ai1_model": "B2_HW_FREEDECAY_FREQ",
+        "ai1_model_version": "1.0",
+        "impact_at": impact_at,
+        "judged_at": "2026-12-15T05:13:02.400Z",
+        "graded_at": "2026-12-15T05:13:02.650Z",
+        "score_ratio": 2.4,
+        "risk_score": risk_score,
+        "risk_level": risk_level,
+        "risk_level_ko": "경고",
+        "hold_code": "",
+        "reason": "AI① r 2.4 → 경고 62.4점",
+    }
+    event.update(overrides)
+    return event
+
+
+def make_grade_message(*events, demo=False, display_mode="GRADE", bridge_id="BRIDGE_DEV"):
+    bridge = {
+        "bridge": "TRUSS",
+        "models": [{"model_family": "B2", "hw_state_code": "HW_SUITABLE"}],
+    }
+
+    if bridge_id is not None:
+        bridge["bridge_id"] = bridge_id
+
+    if display_mode is not None:
+        bridge["display"] = {"mode": display_mode, "text": "표시 문구"}
+
+    return {
+        "schema_version": "ai2-hw-grade-v2-draft",
+        "message_type": "GRADE_EVENT",
+        "demo": demo,
+        "provenance": {"ai2_code_commit": "test"},
+        "bridges": [bridge],
+        "events": list(events) or [make_grade_event()],
+    }
+
+
+def make_status_message(ai_status_at="2026-12-15T05:12:40.000Z", ai1_state="OK"):
+    return {
+        "schema_version": "ai2-hw-grade-v2-draft",
+        "message_type": "AI_STATUS",
+        "demo": False,
+        "bridges": [{
+            "bridge": "TRUSS",
+            "bridge_id": "BRIDGE_DEV",
+            "ai_status_at": ai_status_at,
+            "ai1_state": ai1_state,
+        }],
+        "events": [],
+    }
+
+
+class AI2IngestTestBase(DeviceIngestTestBase):
+
+    def setUp(self):
+        super().setUp()
+        self.service_token = generate_device_token()
+        ServiceToken.objects.create(
+            name="AI2",
+            token_hash=hash_device_token(self.service_token),
+            issued_at=timezone.now(),
+        )
+
+    def send(self, body, token=None):
+        token = self.service_token if token is None else token
+        headers = {"HTTP_AUTHORIZATION": f"Bearer {token}"} if token else {}
+        return self.client.post(AI2_INGEST_URL, body, format="json", **headers)
+
+
+class AI2IngestAuthTests(AI2IngestTestBase):
+
+    def test_requires_service_token(self):
+        self.assertEqual(self.send(make_grade_message(), token="").status_code, 401)
+        self.assertEqual(self.send(make_grade_message(), token="wrong").status_code, 401)
+        # HW 장치 토큰으로는 받을 수 없다.
+        self.assertEqual(self.send(make_grade_message(), token=self.token).status_code, 401)
+        self.assertEqual(ImpactEvent.objects.count(), 0)
+
+    def test_inactive_service_token(self):
+        ServiceToken.objects.update(is_active=False)
+        response = self.send(make_grade_message())
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.data["code"], "INVALID_TOKEN")
+
+    def test_user_login_token_is_not_needed(self):
+        # 전역 쓰기 권한(사용자 토큰)과 별개로 서비스 토큰만으로 받는다.
+        self.assertEqual(self.send(make_grade_message()).status_code, 201)
+
+
+class AI2GradeEventTests(AI2IngestTestBase):
+
+    def test_grade_event_is_stored(self):
+        event = make_grade_event(ind_f1_hz=47.3, ind_d_f1_pct=-1.42, hold_reason="")
+        body = make_grade_message(event)
+
+        response = self.send(body)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["created_count"], 1)
+        self.assertEqual(response.data["duplicate_count"], 0)
+        self.assertEqual(response.data["alert_count"], 1)
+
+        row = ImpactEvent.objects.get()
+        self.assertEqual(str(row.impact_event_id), event["impact_event_id"])
+        self.assertEqual(row.bridge, self.bridge)
+        self.assertEqual(row.source_bridge, "TRUSS")
+        self.assertFalse(row.demo)
+        self.assertEqual(row.risk_level, "WARNING")
+        self.assertEqual(row.risk_score, 62.4)
+        self.assertEqual(row.display_mode, "GRADE")
+        self.assertEqual(row.indicators, {"ind_f1_hz": 47.3, "ind_d_f1_pct": -1.42})
+        self.assertEqual(row.impact_at.isoformat(), "2026-12-15T05:12:30.123000+00:00")
+        self.assertEqual(row.raw_payload, body)
+
+        state = BridgeAIState.objects.get(bridge=self.bridge)
+        self.assertEqual(state.latest_event, row)
+        self.assertEqual(state.display_mode, "GRADE")
+        self.assertEqual(state.models_state, body["bridges"][0]["models"])
+
+    def test_same_event_again_is_duplicate(self):
+        body = make_grade_message()
+
+        self.assertEqual(self.send(body).status_code, 201)
+        response = self.send(body)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["created_count"], 0)
+        self.assertEqual(response.data["duplicate_count"], 1)
+        self.assertEqual(ImpactEvent.objects.count(), 1)
+        self.assertEqual(Alert.objects.count(), 1)
+
+    def test_same_key_different_content_is_conflict(self):
+        event = make_grade_event()
+        self.send(make_grade_message(event))
+
+        changed = dict(event, risk_level="DANGER", risk_score=90.0)
+        new_event = make_grade_event()
+        response = self.send(make_grade_message(new_event, changed))
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["code"], "EVENT_CONFLICT")
+        self.assertEqual(
+            response.data["errors"]["impact_event_ids"],
+            [event["impact_event_id"]],
+        )
+        # 충돌이 있으면 같은 요청의 새 이벤트도 저장하지 않는다.
+        self.assertEqual(ImpactEvent.objects.count(), 1)
+        self.assertEqual(ImpactEvent.objects.get().risk_level, "WARNING")
+
+    def test_held_keeps_null_score(self):
+        event = make_grade_event(
+            risk_level="HELD", risk_score=None,
+            risk_level_ko="판정 보류", hold_code="SHORT_DECAY",
+        )
+
+        response = self.send(make_grade_message(event, display_mode="HOLD"))
+
+        self.assertEqual(response.status_code, 201, response.data)
+        row = ImpactEvent.objects.get()
+        self.assertEqual(row.risk_level, "HELD")
+        self.assertIsNone(row.risk_score)
+        self.assertEqual(row.hold_code, "SHORT_DECAY")
+        self.assertEqual(response.data["alert_count"], 0)
+
+    def test_score_rules(self):
+        cases = [
+            dict(risk_level="HELD", risk_score=0),
+            dict(risk_level="WARNING", risk_score=None),
+            dict(risk_level="WARNING", risk_score=120),
+            dict(risk_level="WARNING", risk_score=True),
+            dict(risk_level="WARNING", risk_score="62.4"),
+            dict(risk_level="UNKNOWN", risk_score=10),
+        ]
+
+        for case in cases:
+            response = self.send(make_grade_message(make_grade_event(**case)))
+            self.assertEqual(response.status_code, 400, case)
+
+        self.assertEqual(ImpactEvent.objects.count(), 0)
+
+    def test_alert_policy(self):
+        cases = [
+            # (demo, display_mode, risk_level, score, 알림 생성 여부)
+            (False, "GRADE", "WARNING", 60, True),
+            (False, "GRADE", "DANGER", 90, True),
+            (False, "GRADE", "CAUTION", 40, False),
+            (False, "GRADE", "NORMAL", 10, False),
+            (False, "HOLD", "DANGER", 90, False),  # 검증 전 (안 A)
+            (True, "DEMO", "DANGER", 90, False),   # 합성 시연
+        ]
+
+        for demo, mode, level, score, expected in cases:
+            event = make_grade_event(risk_level=level, risk_score=score)
+            response = self.send(make_grade_message(event, demo=demo, display_mode=mode))
+
+            self.assertEqual(response.status_code, 201, response.data)
+            row = ImpactEvent.objects.get(impact_event_id=event["impact_event_id"])
+            self.assertEqual(hasattr(row, "alert"), expected, (demo, mode, level))
+
+            if expected:
+                self.assertEqual(row.alert.risk_level, level)
+                self.assertEqual(row.alert.bridge, self.bridge)
+
+    def test_display_mode_falls_back_to_bridge_state_then_hold(self):
+        first = make_grade_event()
+        self.send(make_grade_message(first, display_mode=None))
+        self.assertEqual(ImpactEvent.objects.get().display_mode, "HOLD")
+
+        self.send(make_grade_message(make_grade_event(), display_mode="GRADE"))
+        third = make_grade_event()
+        self.send(make_grade_message(third, display_mode=None))
+
+        self.assertEqual(
+            ImpactEvent.objects.get(impact_event_id=third["impact_event_id"]).display_mode,
+            "GRADE",
+        )
+
+    def test_latest_event_follows_impact_at_not_arrival(self):
+        later = make_grade_event(impact_at="2026-12-15T05:20:00.000Z")
+        earlier = make_grade_event(impact_at="2026-12-15T05:10:00.000Z")
+
+        self.send(make_grade_message(later))
+        self.send(make_grade_message(earlier))
+
+        state = BridgeAIState.objects.get(bridge=self.bridge)
+        self.assertEqual(str(state.latest_event.impact_event_id), later["impact_event_id"])
+
+        events = self.client.get(IMPACT_EVENTS_URL).data
+        self.assertEqual(
+            [item["impact_event_id"] for item in events],
+            [later["impact_event_id"], earlier["impact_event_id"]],
+        )
+
+    def test_validation_errors_save_nothing(self):
+        bad_uuid = make_grade_event(impact_event_id="not-uuid")
+        naive = make_grade_event(impact_at="2026-12-15T05:12:30")
+        repeated = make_grade_event()
+
+        cases = [
+            (make_grade_message(bad_uuid), "events[0].impact_event_id"),
+            (make_grade_message(naive), "events[0].impact_at"),
+            (make_grade_message(repeated, dict(repeated)), "events[1].impact_event_id"),
+            (dict(make_grade_message(), schema_version="ai2-risk-evidence-v1"), "schema_version"),
+            (dict(make_grade_message(), message_type="OTHER"), "message_type"),
+            (dict(make_grade_message(), demo="false"), "demo"),
+            (dict(make_grade_message(), events=[]), "events"),
+            (make_grade_message(make_grade_event(ind_f1_hz="47")), "events[0].ind_f1_hz"),
+        ]
+
+        for body, key in cases:
+            response = self.send(body)
+            self.assertEqual(response.status_code, 400, key)
+            self.assertIn(key, response.data["errors"], key)
+
+        self.assertEqual(ImpactEvent.objects.count(), 0)
+
+
+class AI2BridgeResolutionTests(AI2IngestTestBase):
+
+    def test_real_event_without_bridge_id_needs_map(self):
+        event = make_grade_event()
+        del event["bridge_id"]
+
+        response = self.send(make_grade_message(event, bridge_id=None))
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["code"], "UNKNOWN_BRIDGE")
+        self.assertIn("events[0].bridge_id", response.data["errors"])
+
+        with override_settings(AI2_BRIDGE_ID_MAP={"TRUSS": "BRIDGE_DEV"}):
+            response = self.send(make_grade_message(event, bridge_id=None))
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(ImpactEvent.objects.get().bridge, self.bridge)
+
+    def test_unknown_bridge_id(self):
+        event = make_grade_event(bridge_id="NO_SUCH")
+        response = self.send(make_grade_message(event))
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("events[0].bridge_id", response.data["errors"])
+
+    def test_demo_goes_to_demo_bridge_and_is_hidden_by_default(self):
+        event = make_grade_event(risk_level="DANGER", risk_score=98.0)
+        # 시연은 bridge_id가 있어도 시연 전용 교량으로 간다.
+        response = self.send(make_grade_message(event, demo=True, display_mode="DEMO"))
+
+        self.assertEqual(response.status_code, 201, response.data)
+        row = ImpactEvent.objects.get()
+        self.assertTrue(row.demo)
+        self.assertEqual(row.bridge.bridge_id, "DEMO_TRUSS")
+        self.assertEqual(row.bridge.bridge_type, "STEEL_TRUSS")
+        self.assertEqual(Alert.objects.count(), 0)
+
+        self.assertEqual(self.client.get(IMPACT_EVENTS_URL).data, [])
+        self.assertEqual(len(self.client.get(IMPACT_EVENTS_URL, {"demo": "true"}).data), 1)
+        self.assertEqual(len(self.client.get(IMPACT_EVENTS_URL, {"demo": "all"}).data), 1)
+        self.assertEqual(self.client.get(IMPACT_EVENTS_URL, {"demo": "x"}).status_code, 400)
+
+        self.assertEqual(self.client.get(BRIDGE_AI_STATUS_URL).data, [])
+        demo_states = self.client.get(BRIDGE_AI_STATUS_URL, {"demo": "true"}).data
+        self.assertEqual(demo_states[0]["bridge_id"], "DEMO_TRUSS")
+
+    def test_demo_unknown_bridge_name(self):
+        event = make_grade_event(bridge="ARCH")
+        response = self.send(make_grade_message(event, demo=True))
+        self.assertEqual(response.status_code, 400)
+
+
+class AI2StatusTests(AI2IngestTestBase):
+
+    def test_status_updates_bridge_state_only(self):
+        response = self.send(make_status_message())
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["updated_count"], 1)
+        self.assertEqual(ImpactEvent.objects.count(), 0)
+
+        state = BridgeAIState.objects.get(bridge=self.bridge)
+        self.assertEqual(state.ai1_state, "OK")
+        self.assertEqual(state.ai_status_at.isoformat(), "2026-12-15T05:12:40+00:00")
+
+    def test_older_status_does_not_overwrite(self):
+        self.send(make_status_message("2026-12-15T05:12:40.000Z", "OK"))
+        response = self.send(make_status_message("2026-12-15T05:12:30.000Z", "ERROR"))
+
+        self.assertEqual(response.data["updated_count"], 0)
+        self.assertEqual(BridgeAIState.objects.get().ai1_state, "OK")
+
+    def test_status_validation(self):
+        body = make_status_message()
+        body["events"] = [make_grade_event()]
+        self.assertEqual(self.send(body).status_code, 400)
+
+        body = make_status_message()
+        del body["bridges"][0]["ai_status_at"]
+        response = self.send(body)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("bridges[0].ai_status_at", response.data["errors"])
+
+    def test_bridge_ai_status_stale(self):
+        now = timezone.now()
+        self.send(make_status_message((now - timedelta(seconds=30)).isoformat()))
+
+        data = self.client.get(BRIDGE_AI_STATUS_URL).data[0]
+        self.assertEqual(data["bridge_id"], "BRIDGE_DEV")
+        self.assertFalse(data["is_ai_stale"])
+        self.assertIsNone(data["latest_event"])
+
+        data = self.client.get(BRIDGE_AI_STATUS_URL, {"stale_after": 10}).data[0]
+        self.assertTrue(data["is_ai_stale"])
+
+    def test_bridge_ai_status_latest_event(self):
+        event = make_grade_event()
+        self.send(make_grade_message(event))
+
+        data = self.client.get(BRIDGE_AI_STATUS_URL, {"bridge_id": "BRIDGE_DEV"}).data[0]
+
+        self.assertEqual(data["latest_event"]["impact_event_id"], event["impact_event_id"])
+        self.assertEqual(data["display_mode"], "GRADE")
+        # 상태 메시지를 받은 적이 없으면 AI 연결 끊김으로 본다.
+        self.assertTrue(data["is_ai_stale"])
+
+
+# =========================================================
+# 충격 이벤트 조회와 충격 전후 1초 기록
+# =========================================================
+class ImpactEventQueryTests(AI2IngestTestBase):
+
+    def setUp(self):
+        super().setUp()
+        self.impact_at = timezone.now() - timedelta(minutes=3)
+        self.event = make_grade_event(impact_at=self.impact_at.isoformat())
+        self.send(make_grade_message(self.event))
+        self.uuid = self.event["impact_event_id"]
+
+    def add_row(self, received_at, measured_at=None):
+        payload = make_payload(uptime_ms=DeviceMeasurement.objects.count() + 1)
+        payload["received_at"] = received_at.isoformat()
+        if measured_at is not None:
+            payload["measured_at"] = measured_at.isoformat()
+        response = self.post(payload)
+        self.assertEqual(response.status_code, 201, response.data)
+        return response.data["measurement_id"]
+
+    def detail(self):
+        return self.client.get(f"{IMPACT_EVENTS_URL}{self.uuid}/").data
+
+    def test_detail_by_impact_event_id(self):
+        data = self.detail()
+
+        self.assertEqual(data["impact_event_id"], self.uuid)
+        self.assertEqual(data["bridge_id"], "BRIDGE_DEV")
+        self.assertEqual(data["alert"]["status"], "UNCONFIRMED")
+        self.assertIn("raw_payload", data)
+        self.assertEqual(data["context"]["collection_status"], "COLLECTING")
+        self.assertEqual(data["context"]["received_rows"], 0)
+
+        self.assertEqual(self.client.get(f"{IMPACT_EVENTS_URL}not-uuid/").status_code, 404)
+        self.assertEqual(self.client.get(f"{IMPACT_EVENTS_URL}{uuid.uuid4()}/").status_code, 404)
+
+    def test_window_rows_include_late_arrivals_and_prefer_measured_at(self):
+        inside = self.add_row(self.impact_at - timedelta(minutes=4))
+        outside = self.add_row(self.impact_at - timedelta(minutes=6))
+        # received_at은 구간 밖이지만 measured_at이 구간 안
+        by_measured = self.add_row(
+            self.impact_at + timedelta(minutes=5, seconds=30),
+            measured_at=self.impact_at + timedelta(minutes=4),
+        )
+
+        url = f"{IMPACT_EVENTS_URL}{self.uuid}/measurements/"
+        ids = [row["id"] for row in self.client.get(url).data]
+        self.assertEqual(ids, [inside, by_measured])
+        self.assertNotIn(outside, ids)
+
+        # 늦게 도착한 기록도 다음 조회에 포함된다.
+        late = self.add_row(self.impact_at + timedelta(seconds=1))
+        ids = [row["id"] for row in self.client.get(url).data]
+        self.assertEqual(ids, [inside, late, by_measured])
+
+        self.assertEqual(self.detail()["context"]["received_rows"], 3)
+
+    def test_collection_complete_after_window_end(self):
+        self.add_row(self.impact_at)
+        self.assertEqual(self.detail()["context"]["collection_status"], "COLLECTING")
+
+        # 구간 끝(impact_at + 5분) 이후 기록 도착
+        self.add_row(self.impact_at + timedelta(minutes=5, seconds=1))
+        self.assertEqual(self.detail()["context"]["collection_status"], "COMPLETE")
+
+    def test_collection_incomplete_after_grace(self):
+        old = make_grade_event(impact_at=(timezone.now() - timedelta(minutes=20)).isoformat())
+        self.send(make_grade_message(old))
+
+        data = self.client.get(f"{IMPACT_EVENTS_URL}{old['impact_event_id']}/").data
+        self.assertEqual(data["context"]["collection_status"], "INCOMPLETE")
+
+    def test_list_filters_and_after_id(self):
+        second = make_grade_event(risk_level="CAUTION", risk_score=40)
+        self.send(make_grade_message(second))
+        first_id = ImpactEvent.objects.get(impact_event_id=self.uuid).id
+
+        data = self.client.get(IMPACT_EVENTS_URL, {"after_id": first_id}).data
+        self.assertEqual([item["impact_event_id"] for item in data], [second["impact_event_id"]])
+
+        data = self.client.get(IMPACT_EVENTS_URL, {"risk_level": "CAUTION"}).data
+        self.assertEqual(len(data), 1)
+        self.assertIsNone(data[0]["alert"])
+
+    def test_alert_list_includes_impact_event(self):
+        data = self.client.get(ALERTS_URL).data[0]
+
+        self.assertEqual(data["impact_event_id"], self.uuid)
+        self.assertEqual(data["risk_score"], 62.4)
+        self.assertEqual(data["display_mode"], "GRADE")
+        self.assertIsNotNone(data["impact_at"])
+
+    def test_read_only(self):
+        login(self.client)
+        url = f"{IMPACT_EVENTS_URL}{self.uuid}/"
+        self.assertEqual(self.client.post(IMPACT_EVENTS_URL, {}).status_code, 405)
+        self.assertEqual(self.client.delete(url).status_code, 405)
+
+
+# =========================================================
+# 서비스 토큰 발급 명령
+# =========================================================
+class IssueServiceTokenCommandTests(TestCase):
+
+    def run_command(self, *args):
+        out = io.StringIO()
+        call_command("issue_service_token", *args, stdout=out)
+        return out.getvalue()
+
+    def token_from(self, output):
+        lines = output.splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith("서비스 토큰"))
+        return next(line for line in lines[index + 1:] if line.strip())
+
+    def test_issue_reissue_and_deactivate(self):
+        first = self.token_from(self.run_command("--name", "ai2"))
+        service = ServiceToken.objects.get(name="AI2")
+        self.assertEqual(service.token_hash, hash_device_token(first))
+
+        second = self.token_from(self.run_command("--name", "AI2"))
+        service.refresh_from_db()
+        self.assertNotEqual(first, second)
+        self.assertEqual(service.token_hash, hash_device_token(second))
+
+        self.run_command("--name", "AI2", "--deactivate")
+        service.refresh_from_db()
+        self.assertFalse(service.is_active)
+        self.assertNotIn(second, ServiceToken.objects.values_list("token_hash", flat=True))

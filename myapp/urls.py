@@ -26,6 +26,11 @@ from .views import (
     AlertStatusHistoryViewSet,
     OperationLogViewSet,
 )
+from .impact_views import (
+    AI2HwGradeIngestView,
+    BridgeAIStatusViewSet,
+    ImpactEventViewSet,
+)
 
 
 # =========================================================
@@ -52,11 +57,25 @@ router.register(r"alerts", AlertViewSet)
 router.register(r"alert-histories", AlertStatusHistoryViewSet)
 router.register(r"operation-logs", OperationLogViewSet)
 
+# AI② 계약 v2: 충격 이벤트·교량별 AI 상태
+router.register(r"impact-events", ImpactEventViewSet)
+router.register(
+    r"bridge-ai-status",
+    BridgeAIStatusViewSet,
+    basename="bridge-ai-status",
+)
+
 
 # =========================================================
 # 인증 API
 # =========================================================
 urlpatterns = [
+    path(
+        "ai2-hw-grades/ingest/",
+        AI2HwGradeIngestView.as_view(),
+        name="ai2-hw-grades-ingest",
+    ),
+
     path(
         "auth/register/",
         RegisterView.as_view(),

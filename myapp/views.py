@@ -1564,6 +1564,7 @@ class AlertViewSet(
         .select_related(
             "bridge",
             "risk_result",
+            "impact_event",
         )
         .all()
     )
