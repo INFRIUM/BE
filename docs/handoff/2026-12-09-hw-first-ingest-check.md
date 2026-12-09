@@ -2,7 +2,9 @@
 
 - 작성일: 2026-12-09
 - 대상: HW 담당
+- 게시: [INFRIUM/HW#3 코멘트](https://github.com/INFRIUM/HW/issues/3#issuecomment-7554152604)
 - 관련: [HW 일괄 전송 연동 정보](2026-12-09-hw-batch-ingest.md), BE PR #7
+- 후속: [10건 일괄 전송·재전송 테스트 확인](2026-12-09-hw-batch-test-check.md)
 
 HW가 Pi4에서 BE로 실측 데이터 1건을 처음 전송했다(2026-12-09 23:13:48 KST, HTTP 201, `received_count` 1, `created_count` 1, `duplicate_count` 0). 이 문서는 BE DB에서 확인한 결과와 다음 테스트 요청을 기록한다.
 

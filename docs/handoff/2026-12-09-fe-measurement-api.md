@@ -3,6 +3,7 @@
 - 작성일: 2026-12-09
 - 대상: FE 담당 (대시보드, 디지털 트윈)
 - 기준: BE PR #7, 「INFREUM HW–BE 통신 연동 명세서」 v0.1
+- 게시: [INFRIUM/FE#3](https://github.com/INFRIUM/FE/issues/3)
 - 관련 문서: [백엔드 개발 명세 3절](../BACKEND.md)
 
 `GET /api/v1/measurements/`의 응답이 HW 실측 1초 집계값으로 바뀌었고, 장치 연결 상태를 주는 `GET /api/v1/devices/`가 새로 생겼다. AI 판정 결과 형식은 AI② JSON 계약 v2로 바뀔 예정이라 아직 확정되지 않았다(4절).
