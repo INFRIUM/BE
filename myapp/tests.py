@@ -12,6 +12,7 @@ import uuid
 from datetime import timedelta
 
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -1755,3 +1756,48 @@ class IssueServiceTokenCommandTests(TestCase):
         service.refresh_from_db()
         self.assertFalse(service.is_active)
         self.assertNotIn(second, ServiceToken.objects.values_list("token_hash", flat=True))
+
+
+# =========================================================
+# FE 연동 확인용 시험 이벤트 명령
+# =========================================================
+class CreateTestImpactEventCommandTests(TestCase):
+
+    def setUp(self):
+        self.bridge = Bridge.objects.create(bridge_id="TRUSS_01", bridge_type="STEEL_TRUSS")
+
+    def run_command(self, *args):
+        out = io.StringIO()
+        call_command("create_test_impact_event", "--bridge-id", "TRUSS_01", *args, stdout=out)
+        return out.getvalue()
+
+    def test_warning_creates_alert_and_latest_event(self):
+        self.run_command()
+        event = ImpactEvent.objects.get()
+        self.assertEqual(event.risk_level, "WARNING")
+        self.assertEqual(event.source_bridge, "TRUSS")
+        self.assertEqual(event.display_mode, "GRADE")
+        self.assertEqual(Alert.objects.get().impact_event, event)
+        self.assertEqual(BridgeAIState.objects.get(bridge=self.bridge).latest_event, event)
+
+    def test_hold_display_creates_no_alert(self):
+        self.run_command("--level", "DANGER", "--display", "HOLD")
+        self.assertEqual(ImpactEvent.objects.get().display_mode, "HOLD")
+        self.assertFalse(Alert.objects.exists())
+
+    def test_cleanup_removes_only_test_events(self):
+        self.run_command("--minutes-ago", "5")
+        self.run_command("--level", "DANGER")
+        alert = Alert.objects.filter(risk_level="DANGER").get()
+        AlertStatusHistory.objects.create(alert=alert, from_status="UNCONFIRMED", to_status="INSPECTING")
+
+        out = io.StringIO()
+        call_command("create_test_impact_event", "--cleanup", stdout=out)
+
+        self.assertFalse(ImpactEvent.objects.exists())
+        self.assertFalse(Alert.objects.exists())
+        self.assertIsNone(BridgeAIState.objects.get(bridge=self.bridge).latest_event)
+
+    def test_unknown_bridge(self):
+        with self.assertRaises(CommandError):
+            call_command("create_test_impact_event", "--bridge-id", "NOPE", stdout=io.StringIO())

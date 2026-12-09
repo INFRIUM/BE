@@ -145,6 +145,12 @@ class AI2HwGradeIngestView(APIView):
                 "JSON 본문을 해석할 수 없습니다.",
             )
 
+        return self.handle_message(data)
+
+    # -----------------------------------------------------
+    # 인증 이후 처리 (시험 이벤트 명령도 같은 경로를 쓴다)
+    # -----------------------------------------------------
+    def handle_message(self, data):
         message, errors = validate_ai2_message(
             data,
             settings.AI2_INGEST_MAX_EVENTS,

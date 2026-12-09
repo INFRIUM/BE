@@ -35,6 +35,7 @@ BE/
     ├── management/commands/register_device.py     # 장치 등록·토큰 발급
     ├── management/commands/check_measurements.py  # 1초 기록 누락·중복·지연 점검
     ├── management/commands/issue_service_token.py # AI② 등 서비스 토큰 발급
+    ├── management/commands/create_test_impact_event.py # FE 연동용 시험 판정 이벤트
     ├── migrations/        # 0001–0010 스키마 이력
     └── tests.py           # HW 수신·조회·장치 상태·권한·알림·명령 테스트
 ```
@@ -409,6 +410,10 @@ Authorization: Token <token>
 
 `context`는 `window_from`, `window_to`, `time_basis`, `received_rows`, `collection_status`다. `collection_status`는 구간 끝 이후 기록이 도착했으면 `COMPLETE`, 아직이면 `COLLECTING`, 구간 끝 + `IMPACT_COLLECTION_GRACE_MINUTES`(기본 10분)가 지나도 완료되지 않으면 `INCOMPLETE`, 시연이면 `NOT_APPLICABLE`이다. 행 개수가 아니라 구간 끝 이후 기록 도착 여부로 판단하므로 중간 누락이 있어도 `COLLECTING`에 머물지 않는다.
 
+v2 알림은 이벤트 1건에 1건이다. 같은 `impact_event_id`의 내용은 바뀌지 않으므로(다른 내용은 `409`) 같은 알림의 등급이 올라가거나 읽음이 초기화되는 일은 없고, 더 높은 등급은 새 이벤트의 새 알림으로 온다.
+
+FE 연동 확인용 시험 이벤트는 `python manage.py create_test_impact_event`로 넣는다. 기본은 `BRIDGE_DEV`, `WARNING`, `display.mode: GRADE`로 알림 1건이 생기고, `--bridge-id`, `--level`(`NORMAL`~`DANGER`, `HELD`), `--display HOLD`(알림 없음), `--minutes-ago`를 지원한다. 토큰 확인만 건너뛰고 실제 수신과 같은 코드로 저장하며, `ai1_model=BE_TEST`로 구분한다. `--cleanup`은 시험 이벤트와 연결 알림·처리 이력을 지우고 교량의 마지막 판정을 남은 이벤트 기준으로 다시 맞춘다.
+
 알림 목록(`GET /api/v1/alerts/`)은 v2 알림에 `impact_event_id`, `impact_at`, `risk_score`, `display_mode`를 함께 준다(v1 알림은 `null`).
 
 > **v1은 기록용.** AI②는 이 절의 v1(`ai2-risk-evidence-v1`)을 더 이상 쓰지 않으며, HW 축소 교량 B2 위험등급용 JSON 계약 v2 초안(`ai2-hw-grade-v2-draft`)을 [INFRIUM/AI-2#27](https://github.com/INFRIUM/AI-2/issues/27)에 공유했다. v2는 `risk_score`(0–100 또는 보류 시 `null`)와 `risk_level`(`NORMAL`~`DANGER`, `HELD`)에 값이 들어오고, 교량별 `display.mode`(`GRADE`/`HOLD`/`DEMO`)와 `demo` 구분이 있다. v1의 "`risk_score`·`risk_level`은 항상 `null`" 검증과 충돌하므로 v1 수신 API로는 v2를 받을 수 없어 v2는 6.0절의 별도 경로로 받는다. 아래 6.1–6.4는 코드에 남아 있는 v1 기준이며, v1 Ingest는 사용자 토큰이 필요하다(4절).
@@ -511,7 +516,7 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 
 ## 7. API 검증 현황
 
-`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령, `measured_at` 선택 수신·형식 검증, AI② v2 수신(서비스 토큰, 저장·중복·충돌, `HELD` 점수 규칙, 알림 정책, 교량 식별·시연 분리, `AI_STATUS`, `latest_event` 순서)과 충격 이벤트·전후 1초 기록·수집 상태·교량 AI 상태 조회, 서비스 토큰 발급 명령이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 107건 통과를 확인했다.
+`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령, `measured_at` 선택 수신·형식 검증, AI② v2 수신(서비스 토큰, 저장·중복·충돌, `HELD` 점수 규칙, 알림 정책, 교량 식별·시연 분리, `AI_STATUS`, `latest_event` 순서)과 충격 이벤트·전후 1초 기록·수집 상태·교량 AI 상태 조회, 서비스 토큰 발급 명령, 시험 이벤트 명령(알림 생성·`HOLD` 미생성·삭제)이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 111건 통과를 확인했다.
 
 HW 연속 전송 시험은 `python manage.py check_measurements --bridge-id BRIDGE_DEV --minutes 30`으로 점검한다. 장치별로 `received_at` 순서에서 `uptime_ms` 간격이 기준 주기(중앙값)의 1.5배를 넘으면 누락, `uptime_ms`와 `received_at`이 같은 행이 2건 이상이면 중복, `uptime_ms`가 줄면 재부팅으로 센다. 저장 지연(`ingested_at - received_at`)의 최소·중앙·95%·최대를 함께 출력한다. `--device-id`, `--from/--to`, `--gap-ms`, `--show`를 지원한다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
 
