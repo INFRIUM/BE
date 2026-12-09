@@ -171,8 +171,8 @@ erDiagram
 
 ```mermaid
 flowchart LR
-    ESP["ESP32 · MPU-6050 / DS18B20"] -->|"약 1초 집계"| PI["Pi4 엣지"]
-    PI -->|"POST /measurements/ · Bearer"| BE["BE · DeviceMeasurement"]
+    ESP["ESP32 · MPU-6050 / DS18B20"] -->|"1초마다 집계값"| PI["Pi4 엣지 · 개별 로컬 저장"]
+    PI -->|"10초마다 POST /measurements/batch/ · 이벤트는 POST /measurements/"| BE["BE · DeviceMeasurement"]
     BE -->|"GET /measurements/?after_id="| A1["AI①"]
     A1 -->|"POST /analysis-windows/ · device_measurements"| BE
     A1 --> A2["AI②"]
@@ -235,6 +235,31 @@ Content-Type: application/json
 | `409` | `EVENT_CONFLICT` | 같은 `event_id`에 다른 본문 |
 
 오류 본문은 `{"status":"error","code":"...","detail":"...","errors":{...}}`이며 `errors`는 검증 실패에만 있다. 저장은 트랜잭션 완료 후 응답한다. 같은 `event_id`가 동시에 들어와 고유 제약에 걸리면 먼저 저장된 행 기준으로 `200` 또는 `409`를 반환한다. `event_id`가 없는 요청은 재전송을 구분할 수 없어 매번 저장된다. 본문 비교는 정렬된 키 JSON의 해시로 하므로 키 순서와 공백 차이는 같은 본문으로 본다. 이 엔드포인트는 전역 `TokenAuthentication`을 사용하지 않는다.
+
+### 3.1.1 HW 일괄 수신 · `POST /api/v1/measurements/batch/`
+
+Pi4는 ESP32의 1초 집계값을 로컬에 개별 저장했다가 10초마다 모아서 보낸다(초기 기준, 서버 부하와 AI 분석 지연을 측정한 뒤 확정). 값을 평균 내지 않고 1초 단위 행을 그대로 저장하므로 AI가 쓰는 해상도는 단건 수신과 같다. 이상 이벤트처럼 바로 보내야 하는 값은 3.1절 단건 API로 보낸다.
+
+```json
+{
+  "items": [
+    {"event_id": "…", "received_at": "2026-12-09T09:44:01+00:00", "measurement": {"device_id": "…", "…": "…"}},
+    {"event_id": "…", "received_at": "2026-12-09T09:44:02+00:00", "measurement": {"device_id": "…", "…": "…"}}
+  ]
+}
+```
+
+각 항목은 3.1절 단건 본문과 같은 계약이며 같은 장치 토큰으로 인증한다. 한 요청은 최대 `DEVICE_BATCH_MAX_ITEMS`건(기본 600)이다.
+
+| HTTP | 조건 |
+| --- | --- |
+| `201` | 한 건 이상 새로 저장. `{"status":"received","received_count":10,"created_count":10,"duplicate_count":0}` |
+| `200` | 모든 항목이 이미 저장된 재전송. `created_count=0` |
+| `400` `INVALID_PAYLOAD` | `items`가 비었거나 최대 건수 초과, 항목 검증 실패(오류 키 `items[3].measurement.x_g`), 요청 안 `event_id` 중복 |
+| `403` `DEVICE_MISMATCH` / `BRIDGE_MISMATCH` | 한 항목이라도 토큰의 장치·교량과 다름. `detail`에 `items[n]` |
+| `409` `EVENT_CONFLICT` | 이미 저장된 `event_id`에 다른 본문. `errors.event_ids`에 목록 |
+
+검증·소유권·충돌 오류가 하나라도 있으면 아무것도 저장하지 않는다. 이미 같은 본문으로 저장된 `event_id`는 건너뛰고 나머지만 한 트랜잭션에서 `bulk_create`로 저장한다. 그래서 통신 장애 뒤 이미 일부가 저장된 묶음을 다시 보내도 중복 없이 새 행만 들어간다. 단건으로 보낸 항목을 나중에 묶음에 다시 넣어도 같은 본문이면 중복으로 처리한다. 동시 재전송이 고유 제약에 걸리면 전체를 롤백하고 한 번 더 판단한다. `event_id`가 없는 항목은 재전송을 구분할 수 없어 매번 저장되므로, Pi4 재전송을 켜기 전에 `event_id`를 붙여야 한다.
 
 ### 3.2 HW 계측 조회 · `GET /api/v1/measurements/`
 
@@ -416,7 +441,7 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 | 리소스 | 제공 기능 |
 | --- | --- |
 | `bridges/`, `components/`, `sensors/`, `experiments/` | 교량·부재·센서·실험 관리 |
-| `measurements/` | HW 수신(POST, Bearer)과 목록/단건 읽기. 수정·삭제 없음 |
+| `measurements/`, `measurements/batch/` | HW 단건·일괄 수신(POST, Bearer)과 목록/단건 읽기. 수정·삭제 없음 |
 | `devices/` | 장치 목록/단건 읽기와 연결 상태 |
 | `sensor-measurements/`, `analysis-windows/`, `anomaly-results/` | 센서별 원시 계측·분석 구간·AI① 결과 관리 |
 | `risk-results/`, `alerts/`, `operation-logs/` | 위험 결과·알림·운영 로그 관리 |
@@ -425,7 +450,7 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 
 ## 7. API 검증 현황
 
-`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 정상 저장과 필드 보존, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-09 로컬 MySQL에서 45건 통과를 확인했다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
+`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-09 로컬 MySQL에서 58건 통과를 확인했다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
 
 아래 표는 그 외 기존 API의 수동 재현 시나리오이며 자동 테스트는 없다.
 
@@ -451,14 +476,14 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 | Commit | 변경 목적별로 나누고 기존 타입 및 이슈 번호 형식을 따른다. 스키마 변경에는 필요한 migration을 함께 커밋한다. |
 | PR | 기본 대상은 `develop`. API 예시, 테스트 결과, DB 변경과 적용 절차, HW·AI·FE 영향 범위를 적는다. |
 
-`.env` 키는 `DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, 선택 키 `DEVICE_STALE_AFTER_SECONDS`(기본 10)다. 장치 토큰은 `.env`가 아니라 DB에 해시로 저장되며 원문은 발급 시 한 번만 출력된다. `.gitignore`가 `.env`와 `.env.*`를 제외하고 예시 파일을 허용한다. 현 설정은 `DEBUG` 기본값이 참이고 CORS 전체 허용이며, `ALLOWED_HOSTS`에 localhost 및 `.ngrok-free.dev`를 포함한다. 외부 연결 전 실제 비밀값은 환경 변수로 주입하고, DEBUG·호스트·CORS·API 권한을 배포 환경에 맞춰 제한하며 토큰·DB 비밀번호를 PR과 요청 기록에 포함하지 않는다.
+`.env` 키는 `DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, 선택 키 `DEVICE_STALE_AFTER_SECONDS`(기본 10), `DEVICE_BATCH_MAX_ITEMS`(기본 600)다. 장치 토큰은 `.env`가 아니라 DB에 해시로 저장되며 원문은 발급 시 한 번만 출력된다. `.gitignore`가 `.env`와 `.env.*`를 제외하고 예시 파일을 허용한다. 현 설정은 `DEBUG` 기본값이 참이고 CORS 전체 허용이며, `ALLOWED_HOSTS`에 localhost 및 `.ngrok-free.dev`를 포함한다. 외부 연결 전 실제 비밀값은 환경 변수로 주입하고, DEBUG·호스트·CORS·API 권한을 배포 환경에 맞춰 제한하며 토큰·DB 비밀번호를 PR과 요청 기록에 포함하지 않는다.
 
 ## 9. 개발 현황과 후속 작업
 
 | 영역 | 코드로 확인한 범위 | 남은 작업 |
 | --- | --- | --- |
 | 저장 기반 | 12개 업무 모델, MySQL 연결 설정, 마이그레이션, CRUD | 개발 MySQL 적용 및 런타임 확인 |
-| HW 수신 | 장치 등록·Bearer 토큰, 14개 필드 검증, `event_id` 재전송 200/409, 원본 보존, 조회·`after_id`, 장치 연결 상태, 자동 테스트 | Pi4 송신 모듈과 종단 시험, `event_id` 필수화 시점, 요청 제한(429), 장치 설치 이력, HTTPS 운영 주소 |
+| HW 수신 | 장치 등록·Bearer 토큰, 14개 필드 검증, 단건·10초 일괄 수신(bulk_create), `event_id` 재전송 200/409, 원본 보존, 조회·`after_id`, 장치 연결 상태, 자동 테스트 | Pi4 송신 모듈과 종단 시험, 서버 부하·AI 지연 측정 후 전송 주기 확정, `event_id` 필수화 시점, 요청 제한(429), 장치 설치 이력, HTTPS 운영 주소 |
 | 센서별 원시 데이터 | `sensor-measurements/` Batch 저장, event 중복 검증, 롤백, 기간 조회 | 원시 파형 계약 확정 시 사용 여부 결정 |
 | AI① | Window·이상 결과 모델과 API, 입력 JSON 보관 필드, Window–HW 계측 연결 | HW 집계값과 학습 특징의 호환성 확인, pull/push 방식과 Window 생성 책임 확정, AI② 자동 호출 |
 | AI② | 계약 검증, 선택적 Window, 품질·근거·원본, 재전송 검사, 조회 필터 | 자동 전송, 동시 재시도, 미매칭 결과 재연결 정책 |

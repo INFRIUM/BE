@@ -36,6 +36,7 @@ from .device_ingest import (
     extract_bearer_token,
     hash_device_token,
     hash_payload,
+    validate_batch_payload,
     validate_ingest_payload,
 )
 
@@ -828,6 +829,8 @@ class DeviceMeasurementViewSet(
     # =====================================================
     # POST /api/v1/measurements/
     #
+    # 1초 집계값 1건 수신. 이상 이벤트 즉시 전송에도 사용한다.
+    #
     # Authorization: Bearer <장치 토큰>
     #
     # 201 신규 저장
@@ -837,55 +840,15 @@ class DeviceMeasurementViewSet(
     # =====================================================
     def create(self, request, *args, **kwargs):
 
-        # -------------------------------------------------
-        # 1. 장치 인증
-        # -------------------------------------------------
-        token = extract_bearer_token(request)
+        device, error = self._authenticate_device(request)
 
-        if token is None:
-            return _ingest_error(
-                status.HTTP_401_UNAUTHORIZED,
-                "UNAUTHORIZED",
-                "Authorization: Bearer <장치 토큰> 헤더가 필요합니다.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        if error:
+            return error
 
-        device = (
-            Device.objects
-            .select_related("bridge")
-            .filter(
-                token_hash=hash_device_token(token)
-            )
-            .first()
-        )
+        payload, error = self._read_json(request)
 
-        if device is None:
-            return _ingest_error(
-                status.HTTP_401_UNAUTHORIZED,
-                "INVALID_TOKEN",
-                "등록되지 않은 장치 토큰입니다.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-
-        if not device.is_active:
-            return _ingest_error(
-                status.HTTP_403_FORBIDDEN,
-                "DEVICE_INACTIVE",
-                "비활성화된 장치입니다.",
-            )
-
-        # -------------------------------------------------
-        # 2. 본문 파싱 및 검증
-        # -------------------------------------------------
-        try:
-            payload = request.data
-
-        except ParseError:
-            return _ingest_error(
-                status.HTTP_400_BAD_REQUEST,
-                "INVALID_JSON",
-                "JSON 본문을 해석할 수 없습니다.",
-            )
+        if error:
+            return error
 
         cleaned, errors = validate_ingest_payload(payload)
 
@@ -897,26 +860,11 @@ class DeviceMeasurementViewSet(
                 errors=errors,
             )
 
-        # -------------------------------------------------
-        # 3. 토큰의 장치·교량과 본문 일치 확인
-        # -------------------------------------------------
-        if cleaned["device_id"].upper() != device.device_id.upper():
-            return _ingest_error(
-                status.HTTP_403_FORBIDDEN,
-                "DEVICE_MISMATCH",
-                "토큰의 장치와 measurement.device_id가 다릅니다.",
-            )
+        error = self._ownership_error(cleaned, device)
 
-        if cleaned["bridge_id"] != device.bridge.bridge_id:
-            return _ingest_error(
-                status.HTTP_403_FORBIDDEN,
-                "BRIDGE_MISMATCH",
-                "장치에 등록된 교량과 measurement.bridge_id가 다릅니다.",
-            )
+        if error:
+            return error
 
-        # -------------------------------------------------
-        # 4. 재전송 확인 (event_id가 있을 때만)
-        # -------------------------------------------------
         event_id = cleaned["event_id"]
         payload_hash = hash_payload(payload)
 
@@ -929,34 +877,17 @@ class DeviceMeasurementViewSet(
             if replay is not None:
                 return replay
 
-        # -------------------------------------------------
-        # 5. 저장
-        #
         # 동시 재전송으로 event_id 고유 제약에 걸리면
         # 먼저 저장된 행 기준으로 다시 판단한다.
-        # -------------------------------------------------
         try:
             with transaction.atomic():
-                measurement = DeviceMeasurement.objects.create(
-                    event_id=event_id,
-                    device=device,
-                    bridge=device.bridge,
-                    received_at=cleaned["received_at"],
-                    uptime_ms=cleaned["uptime_ms"],
-                    x_g=cleaned["x_g"],
-                    y_g=cleaned["y_g"],
-                    z_g=cleaned["z_g"],
-                    temperature_c=cleaned["temperature_c"],
-                    temperature_valid=cleaned["temperature_valid"],
-                    vibration_rms_g=cleaned["vibration_rms_g"],
-                    delta_peak_g=cleaned["delta_peak_g"],
-                    sampling_hz=cleaned["sampling_hz"],
-                    samples=cleaned["samples"],
-                    clips=cleaned["clips"],
-                    missed=cleaned["missed"],
-                    raw_payload=payload,
-                    payload_hash=payload_hash,
+                measurement = self._build_row(
+                    device,
+                    cleaned,
+                    payload,
+                    payload_hash,
                 )
+                measurement.save()
 
         except IntegrityError:
             replay = (
@@ -976,6 +907,223 @@ class DeviceMeasurementViewSet(
                 "measurement_id": measurement.id,
             },
             status=status.HTTP_201_CREATED,
+        )
+
+    # =====================================================
+    # POST /api/v1/measurements/batch/
+    #
+    # Pi4가 로컬에 보관한 1초 집계값 여러 건을 한 요청으로 보낸다.
+    # 값을 평균 내지 않고 1초 단위 행을 그대로 저장한다.
+    #
+    # { "items": [ <단건 POST 본문>, ... ] }
+    #
+    # - 항목 하나라도 검증·소유권 오류면 400/403, 아무것도 저장하지 않는다.
+    # - 이미 저장된 event_id + 같은 본문은 건너뛴다 (재전송).
+    # - 이미 저장된 event_id + 다른 본문이 하나라도 있으면 409, 저장 없음.
+    # - 나머지는 한 트랜잭션에서 bulk_create로 저장한다.
+    #
+    # 201 한 건 이상 신규 저장 / 200 전부 이미 저장된 재전송
+    # =====================================================
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="batch",
+    )
+    def batch(self, request):
+
+        device, error = self._authenticate_device(request)
+
+        if error:
+            return error
+
+        payload, error = self._read_json(request)
+
+        if error:
+            return error
+
+        items, errors = validate_batch_payload(
+            payload,
+            settings.DEVICE_BATCH_MAX_ITEMS,
+        )
+
+        if errors:
+            return _ingest_error(
+                status.HTTP_400_BAD_REQUEST,
+                "INVALID_PAYLOAD",
+                "필드 검증 실패",
+                errors=errors,
+            )
+
+        for index, (cleaned, _) in enumerate(items):
+
+            error = self._ownership_error(
+                cleaned,
+                device,
+                prefix=f"items[{index}].",
+            )
+
+            if error:
+                return error
+
+        rows = [
+            (cleaned, item, hash_payload(item))
+            for cleaned, item in items
+        ]
+
+        # 동시 재전송으로 고유 제약에 걸리면 전체를 롤백하고
+        # 한 번 더 기존 행 기준으로 판단한다.
+        for attempt in range(2):
+            try:
+                return self._save_batch(device, rows)
+
+            except IntegrityError:
+                if attempt:
+                    raise
+
+    def _save_batch(self, device, rows):
+
+        event_ids = [
+            cleaned["event_id"]
+            for cleaned, _, _ in rows
+            if cleaned["event_id"] is not None
+        ]
+
+        existing = dict(
+            DeviceMeasurement.objects
+            .filter(event_id__in=event_ids)
+            .values_list("event_id", "payload_hash")
+        )
+
+        conflicts = [
+            str(cleaned["event_id"])
+            for cleaned, _, payload_hash in rows
+            if cleaned["event_id"] in existing
+            and existing[cleaned["event_id"]] != payload_hash
+        ]
+
+        if conflicts:
+            return _ingest_error(
+                status.HTTP_409_CONFLICT,
+                "EVENT_CONFLICT",
+                "같은 event_id로 다른 본문이 이미 저장되어 있습니다.",
+                errors={"event_ids": conflicts},
+            )
+
+        new_rows = [
+            self._build_row(device, cleaned, item, payload_hash)
+            for cleaned, item, payload_hash in rows
+            if cleaned["event_id"] not in existing
+        ]
+
+        with transaction.atomic():
+            DeviceMeasurement.objects.bulk_create(new_rows)
+
+        created_count = len(new_rows)
+
+        return Response(
+            {
+                "status": "received",
+                "received_count": len(rows),
+                "created_count": created_count,
+                "duplicate_count": len(rows) - created_count,
+            },
+            status=(
+                status.HTTP_201_CREATED
+                if created_count
+                else status.HTTP_200_OK
+            ),
+        )
+
+    # =====================================================
+    # 수신 공통 처리
+    # =====================================================
+    def _authenticate_device(self, request):
+
+        token = extract_bearer_token(request)
+
+        if token is None:
+            return None, _ingest_error(
+                status.HTTP_401_UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "Authorization: Bearer <장치 토큰> 헤더가 필요합니다.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        device = (
+            Device.objects
+            .select_related("bridge")
+            .filter(
+                token_hash=hash_device_token(token)
+            )
+            .first()
+        )
+
+        if device is None:
+            return None, _ingest_error(
+                status.HTTP_401_UNAUTHORIZED,
+                "INVALID_TOKEN",
+                "등록되지 않은 장치 토큰입니다.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        if not device.is_active:
+            return None, _ingest_error(
+                status.HTTP_403_FORBIDDEN,
+                "DEVICE_INACTIVE",
+                "비활성화된 장치입니다.",
+            )
+
+        return device, None
+
+    def _read_json(self, request):
+        try:
+            return request.data, None
+
+        except ParseError:
+            return None, _ingest_error(
+                status.HTTP_400_BAD_REQUEST,
+                "INVALID_JSON",
+                "JSON 본문을 해석할 수 없습니다.",
+            )
+
+    def _ownership_error(self, cleaned, device, prefix=""):
+
+        if cleaned["device_id"].upper() != device.device_id.upper():
+            return _ingest_error(
+                status.HTTP_403_FORBIDDEN,
+                "DEVICE_MISMATCH",
+                f"토큰의 장치와 {prefix}measurement.device_id가 다릅니다.",
+            )
+
+        if cleaned["bridge_id"] != device.bridge.bridge_id:
+            return _ingest_error(
+                status.HTTP_403_FORBIDDEN,
+                "BRIDGE_MISMATCH",
+                f"장치에 등록된 교량과 {prefix}measurement.bridge_id가 다릅니다.",
+            )
+
+        return None
+
+    def _build_row(self, device, cleaned, payload, payload_hash):
+        return DeviceMeasurement(
+            event_id=cleaned["event_id"],
+            device=device,
+            bridge=device.bridge,
+            received_at=cleaned["received_at"],
+            uptime_ms=cleaned["uptime_ms"],
+            x_g=cleaned["x_g"],
+            y_g=cleaned["y_g"],
+            z_g=cleaned["z_g"],
+            temperature_c=cleaned["temperature_c"],
+            temperature_valid=cleaned["temperature_valid"],
+            vibration_rms_g=cleaned["vibration_rms_g"],
+            delta_peak_g=cleaned["delta_peak_g"],
+            sampling_hz=cleaned["sampling_hz"],
+            samples=cleaned["samples"],
+            clips=cleaned["clips"],
+            missed=cleaned["missed"],
+            raw_payload=payload,
+            payload_hash=payload_hash,
         )
 
     def _replay_response(self, event_id, payload_hash):

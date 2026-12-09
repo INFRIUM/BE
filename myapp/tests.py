@@ -394,6 +394,197 @@ class IngestReplayTests(DeviceIngestTestBase):
 
 
 # =========================================================
+# 일괄 수신: Pi4가 1초 단위 데이터 10건을 한 요청으로 전송
+# =========================================================
+BATCH_URL = "/api/v1/measurements/batch/"
+
+
+def make_batch(count=10, with_event_id=True):
+    base = timezone.now() - timedelta(seconds=count)
+
+    items = []
+
+    for i in range(count):
+        item = make_payload(uptime_ms=1000 * i, x_g=-0.5 + i / 1000)
+        item["received_at"] = (base + timedelta(seconds=i)).isoformat()
+
+        if with_event_id:
+            item["event_id"] = str(uuid.uuid4())
+
+        items.append(item)
+
+    return {"items": items}
+
+
+class BatchIngestTests(DeviceIngestTestBase):
+
+    def post_batch(self, body, token=None):
+        if token is None:
+            token = self.token
+
+        headers = {}
+
+        if token:
+            headers["HTTP_AUTHORIZATION"] = f"Bearer {token}"
+
+        return self.client.post(
+            BATCH_URL,
+            body,
+            format="json",
+            **headers,
+        )
+
+    def test_ten_one_second_rows_are_stored_without_averaging(self):
+        body = make_batch(10)
+
+        response = self.post_batch(body)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["status"], "received")
+        self.assertEqual(response.data["received_count"], 10)
+        self.assertEqual(response.data["created_count"], 10)
+        self.assertEqual(response.data["duplicate_count"], 0)
+
+        rows = list(DeviceMeasurement.objects.order_by("uptime_ms"))
+
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(
+            [row.x_g for row in rows],
+            [item["measurement"]["x_g"] for item in body["items"]],
+        )
+        self.assertEqual(rows[3].raw_payload, body["items"][3])
+
+    def test_items_without_event_id_are_accepted(self):
+        response = self.post_batch(make_batch(3, with_event_id=False))
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(DeviceMeasurement.objects.count(), 3)
+
+    def test_full_resend_returns_200_without_new_rows(self):
+        body = make_batch(10)
+
+        self.post_batch(body)
+        response = self.post_batch(copy.deepcopy(body))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["created_count"], 0)
+        self.assertEqual(response.data["duplicate_count"], 10)
+        self.assertEqual(DeviceMeasurement.objects.count(), 10)
+
+    def test_partial_resend_saves_only_new_rows(self):
+        first = make_batch(10)
+        self.post_batch(first)
+
+        # 통신 장애 뒤 밀린 데이터: 앞 5건은 이미 저장됨
+        backlog = {
+            "items": first["items"][5:] + make_batch(5)["items"],
+        }
+
+        response = self.post_batch(backlog)
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data["created_count"], 5)
+        self.assertEqual(response.data["duplicate_count"], 5)
+        self.assertEqual(DeviceMeasurement.objects.count(), 15)
+
+    def test_single_then_batch_resend_is_duplicate(self):
+        body = make_batch(2)
+
+        self.post(body["items"][0])
+
+        response = self.post_batch(body)
+
+        self.assertEqual(response.data["created_count"], 1)
+        self.assertEqual(response.data["duplicate_count"], 1)
+
+    def test_conflicting_resend_returns_409_and_saves_nothing(self):
+        first = make_batch(2)
+        self.post_batch(first)
+
+        changed = copy.deepcopy(first["items"][0])
+        changed["measurement"]["x_g"] = 0.9
+
+        response = self.post_batch({
+            "items": [changed] + make_batch(3)["items"],
+        })
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["code"], "EVENT_CONFLICT")
+        self.assertEqual(
+            response.data["errors"]["event_ids"],
+            [first["items"][0]["event_id"]],
+        )
+        self.assertEqual(DeviceMeasurement.objects.count(), 2)
+
+    def test_one_invalid_item_rejects_whole_batch(self):
+        body = make_batch(10)
+        body["items"][7]["measurement"]["samples"] = "201"
+
+        response = self.post_batch(body)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["code"], "INVALID_PAYLOAD")
+        self.assertIn("items[7].measurement.samples", response.data["errors"])
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_duplicate_event_id_inside_batch(self):
+        body = make_batch(3)
+        body["items"][2]["event_id"] = body["items"][0]["event_id"]
+
+        response = self.post_batch(body)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("items[2].event_id", response.data["errors"])
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_other_device_item_rejects_whole_batch(self):
+        body = make_batch(3)
+        body["items"][1]["measurement"]["device_id"] = "AA:BB:CC:DD:EE:FF"
+
+        response = self.post_batch(body)
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data["code"], "DEVICE_MISMATCH")
+        self.assertIn("items[1]", response.data["detail"])
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_empty_and_missing_items(self):
+        for body in ({"items": []}, {}, {"items": {}}):
+            response = self.post_batch(body)
+
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("items", response.data["errors"])
+
+    @override_settings(DEVICE_BATCH_MAX_ITEMS=5)
+    def test_too_many_items(self):
+        response = self.post_batch(make_batch(6))
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("items", response.data["errors"])
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_requires_device_token(self):
+        response = self.post_batch(make_batch(2), token="")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_batch_rows_are_listed_by_after_id(self):
+        self.post_batch(make_batch(10))
+
+        response = self.client.get(
+            MEASUREMENTS_URL,
+            {"after_id": 0},
+        )
+
+        self.assertEqual(len(response.data), 10)
+        self.assertEqual(
+            [item["uptime_ms"] for item in response.data],
+            [1000 * i for i in range(10)],
+        )
+
+
+# =========================================================
 # 조회: FE·AI①
 # =========================================================
 class MeasurementQueryTests(DeviceIngestTestBase):

@@ -175,3 +175,9 @@ REST_FRAMEWORK = {
 DEVICE_STALE_AFTER_SECONDS = int(
     os.getenv("DEVICE_STALE_AFTER_SECONDS", "10")
 )
+
+# POST /api/v1/measurements/batch/ 한 요청의 최대 항목 수.
+# 기본 전송 주기 10초(10건) + 통신 장애 후 밀린 데이터 재전송을 고려한 값.
+DEVICE_BATCH_MAX_ITEMS = int(
+    os.getenv("DEVICE_BATCH_MAX_ITEMS", "600")
+)

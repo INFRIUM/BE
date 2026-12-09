@@ -14,7 +14,7 @@ INFRIUM은 시간순으로 계측값을 수집하고, 이상 탐지와 구조 �
 
 ```mermaid
 flowchart LR
-    HW["HW · ESP32(MPU-6050, DS18B20) → Pi4 엣지"] -->|"약 1초 구간 집계 · POST /measurements/"| BE["BE · Django REST Framework / MySQL"]
+    HW["HW · ESP32(MPU-6050, DS18B20) → Pi4 엣지"] -->|"1초 집계값을 10초마다 일괄 · POST /measurements/batch/"| BE["BE · Django REST Framework / MySQL"]
     BE -->|"GET /measurements/?after_id= · 자동 수집 후속"| A1["AI① · 특징 추출 / Isolation Forest"]
     A1 -->|"Window와 AI① 결과 · 자동 호출 후속"| A2["AI② · XGBoost Model C"]
     A2 -->|"결과 JSON · BE 수신 API 구현, 자동 전송 후속"| BE
@@ -34,7 +34,7 @@ AI①의 이상 점수는 센서 신호의 이상 징후를, AI②의 `NORMAL / 
 ## 데이터 라이프사이클
 
 1. 실험 시작 전에 교량, 구조 부재, 센서 및 실험 메타데이터를 등록한다. 센서의 3D 좌표는 모델에서의 위치 표시를 지원한다. 좌표 원점, 단위, 축 방향은 FE와 HW가 통합 시 합의한다.
-2. BE가 장치(ESP32 MAC)를 교량에 등록하고 장치 토큰을 발급한다. Pi4는 구간 집계값 1건씩 `POST /api/v1/measurements/`로 보낸다. Django는 토큰·장치·교량 일치와 14개 필드를 검증한 뒤 `DeviceMeasurement`로 저장한다. `event_id`가 있으면 재전송을 `200`, 본문 충돌을 `409`로 처리한다. 기존 센서별 원시 계측 `Measurement`는 `/sensor-measurements/`로 이동해 유지된다.
+2. BE가 장치(ESP32 MAC)를 교량에 등록하고 장치 토큰을 발급한다. ESP32는 1초마다 구간 집계값을 Pi4로 보내고, Pi4는 이를 개별 저장했다가 10초마다 1초 단위 행 10건을 `POST /api/v1/measurements/batch/`로 한 번에 보낸다. 평균을 내지 않으므로 AI가 쓰는 해상도는 1초 그대로다. 이상 이벤트는 `POST /api/v1/measurements/`로 즉시 보낸다. 10초는 초기 기준이며 서버 부하와 AI 분석 지연을 측정한 뒤 확정한다. Django는 토큰·장치·교량 일치와 14개 필드를 검증한 뒤 `DeviceMeasurement`로 저장한다. 일괄 수신은 한 항목이라도 오류면 전체를 거절하고, 이미 저장된 `event_id`는 건너뛰어 재전송 중복을 막는다. 본문이 다른 `event_id`는 `409`다. 기존 센서별 원시 계측 `Measurement`는 `/sensor-measurements/`로 이동해 유지된다.
 3. AI①은 `after_id`로 새 계측을 가져가 분석하고, 사용한 계측을 `AnalysisWindow.device_measurements`로 연결할 수 있다. Window를 누가 언제 만드는지와 자동 수집 방식은 AI 담당과 확정한다.
 4. AI①은 Window의 신호에서 특징을 추출하고 센서별 이상 결과를 만든다. `AnomalyResult`는 Window·센서·모델 버전으로 결과를 추적한다. Window의 `ai1_payload`와 `ai2_request_payload`는 파트 간 JSON을 보존할 수 있다.
 5. AI②는 구조 상태·확률·품질·근거를 결과 JSON으로 제공한다. BE는 `ai2-risk-evidence-v1`을 검증하고, 일치하는 Window가 있으면 연결한다. Window가 없더라도 원본과 결과를 보존한다.
@@ -57,7 +57,7 @@ flowchart LR
 | 범위 | 현재 상태 | 완료 판단 기준 |
 | --- | --- | --- |
 | BE 기반 | 모델, MySQL 설정, 마이그레이션, CRUD 코드 확인 | 개발 DB에서 마이그레이션 및 기본 CRUD 실행 확인 |
-| 계측 수신·조회 | HW 명세 v0.1 수신 API, 장치 토큰, 재전송 200/409, 조회·장치 상태 구현. 자동 테스트 45건 통과(로컬 MySQL) | 실제 Pi4 송신과 재전송을 포함한 종단 시험 |
+| 계측 수신·조회 | HW 명세 v0.1 수신 API, 장치 토큰, 재전송 200/409, 조회·장치 상태, 10초 일괄 수신 구현. 자동 테스트 58건 통과(로컬 MySQL) | 실제 Pi4 송신과 재전송을 포함한 종단 시험 |
 | 사용자·알림 | 토큰 인증, 알림 목록·요약·읽음·상태 이력 코드 확인 | 사용자 흐름 및 API 권한 검증 |
 | AI② 수신·조회 | 계약 검증, Window 선택 연결, 원본 보존, 순차 재전송 처리 및 조회 필터 코드 확인 | 실제 AI② 결과로 정상·오류·동시 재시도 검증 |
 | HW → AI① → AI② → BE → FE | 자동 통합 후속 | 교량 모형에서 생성된 동일 이벤트의 계측·분석·화면 표시를 식별자로 추적 |

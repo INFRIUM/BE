@@ -294,3 +294,66 @@ def validate_ingest_payload(data):
         return None, errors
 
     return cleaned, {}
+
+
+# =========================================================
+# 일괄 수신 본문 검증
+#
+# { "items": [ <단건 본문>, ... ] }
+#
+# 각 항목은 단건 POST 본문과 같은 계약이다.
+# 반환: ([(정제된 값, 원본 항목), ...], 오류 dict)
+# 오류 키는 "items[3].measurement.x_g" 형식이다.
+# =========================================================
+def validate_batch_payload(data, max_items):
+
+    if not isinstance(data, dict):
+        return None, {
+            "non_field_errors":
+                "요청 본문은 JSON 객체여야 합니다."
+        }
+
+    items = data.get("items")
+
+    if not isinstance(items, list) or not items:
+        return None, {
+            "items": "비어 있지 않은 배열이어야 합니다."
+        }
+
+    if len(items) > max_items:
+        return None, {
+            "items": f"한 요청에 최대 {max_items}건입니다. 나눠서 보내세요."
+        }
+
+    errors = {}
+    results = []
+    seen_event_ids = {}
+
+    for index, item in enumerate(items):
+
+        cleaned, item_errors = validate_ingest_payload(item)
+
+        for key, message in item_errors.items():
+            errors[f"items[{index}].{key}"] = message
+
+        if item_errors:
+            continue
+
+        event_id = cleaned["event_id"]
+
+        if event_id is not None:
+            if event_id in seen_event_ids:
+                errors[f"items[{index}].event_id"] = (
+                    f"items[{seen_event_ids[event_id]}]과 "
+                    f"event_id가 중복됩니다."
+                )
+                continue
+
+            seen_event_ids[event_id] = index
+
+        results.append((cleaned, item))
+
+    if errors:
+        return None, errors
+
+    return results, {}
