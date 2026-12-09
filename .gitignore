@@ -35,3 +35,6 @@ Thumbs.db
 # Build artifacts
 build/
 dist/
+
+# Internal bridge dataset reference files
+/docs/bridge-datasets/
