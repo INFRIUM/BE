@@ -175,6 +175,7 @@ def _validate_event(item, prefix, errors):
         ("risk_level_ko", 20, False),
         ("hold_code", 200, False),
         ("hold_reason", 2000, False),
+        ("hold_text", 500, False),
         ("reason", 2000, False),
     ):
         value, error = _string(item.get(key), max_length, required)

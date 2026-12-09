@@ -869,6 +869,7 @@ IMPACT_EVENT_FIELDS = [
     "risk_level",
     "risk_level_ko",
     "hold_code",
+    "hold_text",
     "hold_reason",
     "reason",
     "display_mode",
@@ -888,6 +889,7 @@ class ImpactEventSummarySerializer(serializers.ModelSerializer):
             "risk_level_ko",
             "risk_score",
             "hold_code",
+            "hold_text",
             "display_mode",
         ]
         read_only_fields = fields

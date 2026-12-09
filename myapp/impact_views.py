@@ -315,6 +315,7 @@ class AI2HwGradeIngestView(APIView):
                         risk_level_ko=event["risk_level_ko"],
                         hold_code=event["hold_code"],
                         hold_reason=event["hold_reason"],
+                        hold_text=event["hold_text"],
                         reason=event["reason"],
                         display_mode=display_mode,
                         indicators=event["indicators"],
@@ -356,6 +357,7 @@ class AI2HwGradeIngestView(APIView):
                 "received_count": len(events),
                 "created_count": len(created),
                 "duplicate_count": len(events) - len(created),
+                "duplicate": not created,
                 "alert_count": len(alerts),
             },
             status=(

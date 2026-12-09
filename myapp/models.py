@@ -1396,6 +1396,12 @@ class ImpactEvent(models.Model):
         blank=True,
     )
 
+    # 보류 화면 문구 (계약 v2 6절, AI②가 hold_code로 만든 값)
+    hold_text = models.CharField(
+        max_length=500,
+        blank=True,
+    )
+
     reason = models.TextField(
         blank=True,
     )

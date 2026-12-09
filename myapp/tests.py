@@ -1333,6 +1333,7 @@ class AI2GradeEventTests(AI2IngestTestBase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data["created_count"], 1)
         self.assertEqual(response.data["duplicate_count"], 0)
+        self.assertFalse(response.data["duplicate"])
         self.assertEqual(response.data["alert_count"], 1)
 
         row = ImpactEvent.objects.get()
@@ -1352,6 +1353,27 @@ class AI2GradeEventTests(AI2IngestTestBase):
         self.assertEqual(state.display_mode, "GRADE")
         self.assertEqual(state.models_state, body["bridges"][0]["models"])
 
+    def test_final_contract_example_is_accepted(self):
+        # 계약 v2 확정본 4-1 예시 형식 (schema_version 확정값, hold_text, ind_* 6개)
+        body = make_grade_message(
+            make_grade_event(
+                risk_level="CAUTION", risk_score=36.9, risk_level_ko="주의",
+                hold_text="", hold_reason="",
+                ind_f1_hz=47.3, ind_f2_hz=118.6, ind_d_f1_pct=-1.42,
+                ind_d_f2_pct=-0.95, ind_decay_s=12.4, ind_peak_ratio1=25.1,
+            ),
+            display_mode="HOLD",
+        )
+        body["schema_version"] = "ai2-hw-grade-v2"
+
+        response = self.send(body)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        row = ImpactEvent.objects.get()
+        self.assertEqual(row.schema_version, "ai2-hw-grade-v2")
+        self.assertEqual(len(row.indicators), 6)
+        self.assertEqual(response.data["alert_count"], 0)
+
     def test_same_event_again_is_duplicate(self):
         body = make_grade_message()
 
@@ -1361,6 +1383,7 @@ class AI2GradeEventTests(AI2IngestTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["created_count"], 0)
         self.assertEqual(response.data["duplicate_count"], 1)
+        self.assertTrue(response.data["duplicate"])
         self.assertEqual(ImpactEvent.objects.count(), 1)
         self.assertEqual(Alert.objects.count(), 1)
 
@@ -1386,6 +1409,7 @@ class AI2GradeEventTests(AI2IngestTestBase):
         event = make_grade_event(
             risk_level="HELD", risk_score=None,
             risk_level_ko="판정 보류", hold_code="SHORT_DECAY",
+            hold_text="자유 진동이 짧아 판정 보류",
         )
 
         response = self.send(make_grade_message(event, display_mode="HOLD"))
@@ -1395,7 +1419,12 @@ class AI2GradeEventTests(AI2IngestTestBase):
         self.assertEqual(row.risk_level, "HELD")
         self.assertIsNone(row.risk_score)
         self.assertEqual(row.hold_code, "SHORT_DECAY")
+        self.assertEqual(row.hold_text, "자유 진동이 짧아 판정 보류")
         self.assertEqual(response.data["alert_count"], 0)
+
+        detail = self.client.get(f"{IMPACT_EVENTS_URL}{event['impact_event_id']}/").data
+        self.assertEqual(detail["hold_text"], "자유 진동이 짧아 판정 보류")
+        self.assertIsNone(detail["risk_score"])
 
     def test_score_rules(self):
         cases = [
