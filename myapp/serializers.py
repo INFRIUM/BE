@@ -210,6 +210,7 @@ class DeviceMeasurementSerializer(serializers.ModelSerializer):
             "device_id",
             "bridge_id",
             "received_at",
+            "measured_at",
             "ingested_at",
             "uptime_ms",
             "x_g",

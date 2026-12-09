@@ -582,6 +582,7 @@ class Device(models.Model):
 # 필드명과 단위(g, °C, Hz)는 HW 계약을 그대로 유지한다.
 #
 # - received_at: Pi4 수신 시각 (계측 시각이 아님)
+# - measured_at: ESP32 1초 계측 구간 종료 시각(Pi4 UTC 환산), 선택
 # - ingested_at: Django 저장 시각
 # - temperature_c: 측정 실패 시 NULL (0으로 치환하지 않음)
 # - raw_payload: 수신 JSON 원본
@@ -616,6 +617,12 @@ class DeviceMeasurement(models.Model):
     )
 
     received_at = models.DateTimeField()
+
+    # 계측 구간 종료 시각. HW가 보내기 전 기록은 NULL.
+    measured_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
 
     ingested_at = models.DateTimeField(
         auto_now_add=True,
@@ -661,6 +668,9 @@ class DeviceMeasurement(models.Model):
             ),
             models.Index(
                 fields=["bridge", "received_at"]
+            ),
+            models.Index(
+                fields=["bridge", "measured_at"]
             ),
         ]
 

@@ -1146,3 +1146,65 @@ class CheckMeasurementsTests(DeviceIngestTestBase):
     def test_command_with_no_rows(self):
         output = self.run_command("--bridge-id", "NONE")
         self.assertIn("조건에 맞는 기록이 없습니다.", output)
+
+
+# =========================================================
+# measured_at: ESP32 1초 계측 구간 종료 시각 (선택)
+# =========================================================
+class MeasuredAtTests(DeviceIngestTestBase):
+
+    def test_measured_at_is_optional(self):
+        response = self.post(make_payload())
+
+        self.assertEqual(response.status_code, 201)
+        row = DeviceMeasurement.objects.get(pk=response.data["measurement_id"])
+        self.assertIsNone(row.measured_at)
+
+        payload = make_payload(uptime_ms=58426)
+        payload["measured_at"] = None
+        self.assertEqual(self.post(payload).status_code, 201)
+
+    def test_measured_at_is_stored_and_returned(self):
+        payload = make_payload()
+        payload["measured_at"] = "2026-12-09T09:44:01.512Z"
+
+        response = self.post(payload)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        row = DeviceMeasurement.objects.get(pk=response.data["measurement_id"])
+        self.assertEqual(
+            row.measured_at.isoformat(),
+            "2026-12-09T09:44:01.512000+00:00",
+        )
+        self.assertEqual(row.raw_payload["measured_at"], payload["measured_at"])
+
+        listed = self.client.get(MEASUREMENTS_URL).data[0]
+        self.assertEqual(listed["measured_at"], "2026-12-09T09:44:01.512000Z")
+
+    def test_measured_at_needs_timezone_and_iso_string(self):
+        for value in ("2026-12-09T09:44:01.512", "not-a-time", 1733737441):
+            payload = make_payload()
+            payload["measured_at"] = value
+
+            response = self.post(payload)
+
+            self.assertEqual(response.status_code, 400, value)
+            self.assertIn("measured_at", response.data["errors"])
+
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)
+
+    def test_batch_item_measured_at(self):
+        body = make_batch(2)
+        body["items"][0]["measured_at"] = "2026-12-09T09:44:01.000Z"
+        body["items"][1]["measured_at"] = "bad"
+
+        response = self.client.post(
+            BATCH_URL,
+            body,
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {self.token}",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("items[1].measured_at", response.data["errors"])
+        self.assertEqual(DeviceMeasurement.objects.count(), 0)

@@ -1112,6 +1112,7 @@ class DeviceMeasurementViewSet(
             device=device,
             bridge=device.bridge,
             received_at=cleaned["received_at"],
+            measured_at=cleaned["measured_at"],
             uptime_ms=cleaned["uptime_ms"],
             x_g=cleaned["x_g"],
             y_g=cleaned["y_g"],

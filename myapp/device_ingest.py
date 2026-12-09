@@ -7,6 +7,7 @@
 # {
 #   "event_id": "<UUID, 선택>",
 #   "received_at": "<Pi4 수신 시각, ISO 8601 + 시간대>",
+#   "measured_at": "<ESP32 1초 구간 종료 시각(Pi4 UTC 환산), 선택>",
 #   "measurement": { 4절 데이터 사전 14개 필드 }
 # }
 #
@@ -183,6 +184,27 @@ MEASUREMENT_FIELDS = {
 # 오류가 하나라도 있으면 저장하지 않는다.
 # 계약에 없는 추가 키는 거절하지 않고 raw_payload에 보존한다.
 # =========================================================
+def _parse_aware_datetime(value):
+    """ISO 8601 + 시간대 문자열 → (datetime, None) 또는 (None, 오류 문구)."""
+
+    if not isinstance(value, str):
+        return None, "ISO 8601 문자열이어야 합니다."
+
+    try:
+        parsed = parse_datetime(value)
+
+    except ValueError:
+        parsed = None
+
+    if parsed is None:
+        return None, "ISO 8601 문자열이어야 합니다."
+
+    if parsed.tzinfo is None:
+        return None, "시간대(예: +00:00)를 포함해야 합니다."
+
+    return parsed, None
+
+
 def validate_ingest_payload(data):
     errors = {}
 
@@ -215,29 +237,33 @@ def validate_ingest_payload(data):
     # -----------------------------------------------------
     # received_at (필수, 시간대 포함)
     # -----------------------------------------------------
-    received_at = data.get("received_at")
-
     if "received_at" not in data:
         errors["received_at"] = "필수 필드입니다."
 
-    elif not isinstance(received_at, str):
-        errors["received_at"] = "ISO 8601 문자열이어야 합니다."
-
     else:
-        try:
-            parsed = parse_datetime(received_at)
+        parsed, error = _parse_aware_datetime(data.get("received_at"))
 
-        except ValueError:
-            parsed = None
-
-        if parsed is None:
-            errors["received_at"] = "ISO 8601 문자열이어야 합니다."
-
-        elif parsed.tzinfo is None:
-            errors["received_at"] = "시간대(예: +00:00)를 포함해야 합니다."
-
+        if error:
+            errors["received_at"] = error
         else:
             cleaned["received_at"] = parsed
+
+    # -----------------------------------------------------
+    # measured_at (선택, 시간대 포함)
+    #
+    # ESP32 1초 계측 구간이 끝난 시각을 Pi4 UTC로 환산한 값.
+    # 없거나 null이면 NULL로 저장하고 received_at을 시간 기준으로 쓴다.
+    # -----------------------------------------------------
+    if data.get("measured_at") is None:
+        cleaned["measured_at"] = None
+
+    else:
+        parsed, error = _parse_aware_datetime(data["measured_at"])
+
+        if error:
+            errors["measured_at"] = error
+        else:
+            cleaned["measured_at"] = parsed
 
     # -----------------------------------------------------
     # measurement (필수 객체)

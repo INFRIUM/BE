@@ -32,7 +32,7 @@ BE/
     ├── urls.py            # DefaultRouter, 인증 라우트
     ├── management/commands/register_device.py     # 장치 등록·토큰 발급
     ├── management/commands/check_measurements.py  # 1초 기록 누락·중복·지연 점검
-    ├── migrations/        # 0001–0007 스키마 이력
+    ├── migrations/        # 0001–0008 스키마 이력
     └── tests.py           # HW 수신·조회·장치 상태·권한·알림·명령 테스트
 ```
 
@@ -129,6 +129,7 @@ erDiagram
 | `event_id` | 선택 UUID, 전역 고유(NULL 다수 허용). Pi4 → BE 재전송 중복 방지. |
 | `device`, `bridge` | 토큰으로 확인된 장치와 그 장치의 등록 교량(PROTECT). |
 | `received_at` | Pi4 수신 시각(UTC). 계측 시각이 아니다. |
+| `measured_at` | ESP32 1초 계측 구간이 끝난 시각을 Pi4 UTC로 환산한 값. 선택이며 HW가 보내기 전 기록은 `NULL`. 충격 전후 기록 연결에서 `received_at`보다 우선한다. |
 | `ingested_at` | Django 저장 시각. |
 | `uptime_ms` | BigInteger. ESP32 부팅 후 경과 ms, 32비트 순환 가능. |
 | `x_g`, `y_g`, `z_g` | 구간 평균 가속도(g), 중력 성분 포함. |
@@ -138,7 +139,7 @@ erDiagram
 | `raw_payload` | 수신 JSON 원본. 계약 밖 추가 키도 보존. |
 | `payload_hash` | 정렬된 키 JSON의 SHA-256. 재전송 본문 비교용. |
 
-`(device, received_at)`, `(bridge, received_at)` 인덱스가 있다. 측정값은 API로 수정·삭제하지 않는다. 원시 200Hz 파형은 HW가 전송하지 않으므로 이 데이터로 복원할 수 없다.
+`(device, received_at)`, `(bridge, received_at)`, `(bridge, measured_at)` 인덱스가 있다. 측정값은 API로 수정·삭제하지 않는다. 원시 200Hz 파형은 HW가 전송하지 않으므로 이 데이터로 복원할 수 없다.
 
 ### 2.7 AnalysisWindow · `analysis_windows`
 
@@ -221,7 +222,7 @@ Content-Type: application/json
 }
 ```
 
-`event_id`는 선택이다(HW v0.1에 없음). `received_at`은 시간대를 포함해야 한다. `measurement`의 14개 키는 모두 필수이며 `temperature_c`만 `null`을 허용한다. 숫자는 JSON 숫자형이고 유한해야 하며 문자열과 boolean은 숫자로 받지 않는다. 정수 필드는 정수만 받는다. `uptime_ms`는 0–2³²−1, `vibration_rms_g`·`delta_peak_g`는 0 이상, `sampling_hz`는 양수, `samples`는 1 이상, `clips`는 0 이상 `samples` 이하, `missed`는 0 이상이다. `temperature_c`는 −55–125이고, `temperature_valid=false`이면 `null`, `true`이면 숫자여야 한다. 계약 밖 추가 키는 거절하지 않고 `raw_payload`에 보존한다.
+`event_id`는 선택이다(HW v0.1에 없음). `received_at`은 시간대를 포함해야 한다. 최상위 `measured_at`은 선택이며, 보내면 시간대를 포함한 ISO 8601 문자열이어야 한다(`null`은 생략과 같다). 이미 보낸 `event_id`의 기록에 나중에 `measured_at`을 붙여 다시 보내면 본문이 달라 `409`가 되므로, `measured_at`은 새 기록부터 넣는다. `measurement`의 14개 키는 모두 필수이며 `temperature_c`만 `null`을 허용한다. 숫자는 JSON 숫자형이고 유한해야 하며 문자열과 boolean은 숫자로 받지 않는다. 정수 필드는 정수만 받는다. `uptime_ms`는 0–2³²−1, `vibration_rms_g`·`delta_peak_g`는 0 이상, `sampling_hz`는 양수, `samples`는 1 이상, `clips`는 0 이상 `samples` 이하, `missed`는 0 이상이다. `temperature_c`는 −55–125이고, `temperature_valid=false`이면 `null`, `true`이면 숫자여야 한다. 계약 밖 추가 키는 거절하지 않고 `raw_payload`에 보존한다.
 
 | HTTP | `code` | 조건 |
 | --- | --- | --- |
@@ -268,7 +269,7 @@ GET /api/v1/measurements/?bridge_id=BRIDGE_DEV&device_id=20:E7:C8:65:D8:FC&from=
 GET /api/v1/measurements/?after_id=1200&limit=1000
 ```
 
-필터는 모두 선택이고 AND로 결합된다. `from/to`는 `received_at`의 포함 경계이며, 오프셋이 없으면 UTC로 해석한다. `after_id`를 주면 그 id보다 큰 행을 id 오름차순으로, 없으면 `-received_at, -id` 순서로 반환한다. `limit`은 기본 500, 최대 5000이다. 목록 응답은 배열이며 각 항목은 `id`, `event_id`, `device_id`, `bridge_id`, `received_at`, `ingested_at`, 그리고 HW 필드 12개다. `GET /api/v1/measurements/{id}/`는 `raw_payload`를 추가로 반환한다. PUT·PATCH·DELETE는 `405`다. 조회는 인증을 요구하지 않는다.
+필터는 모두 선택이고 AND로 결합된다. `from/to`는 `received_at`의 포함 경계이며, 오프셋이 없으면 UTC로 해석한다. `after_id`를 주면 그 id보다 큰 행을 id 오름차순으로, 없으면 `-received_at, -id` 순서로 반환한다. `limit`은 기본 500, 최대 5000이다. 목록 응답은 배열이며 각 항목은 `id`, `event_id`, `device_id`, `bridge_id`, `received_at`, `measured_at`, `ingested_at`, 그리고 HW 필드 12개다. `GET /api/v1/measurements/{id}/`는 `raw_payload`를 추가로 반환한다. PUT·PATCH·DELETE는 `405`다. 조회는 인증을 요구하지 않는다.
 
 ### 3.3 장치 연결 상태 · `GET /api/v1/devices/`
 
@@ -462,7 +463,7 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 
 ## 7. API 검증 현황
 
-`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 73건 통과를 확인했다.
+`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령, `measured_at` 선택 수신·형식 검증이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 77건 통과를 확인했다.
 
 HW 연속 전송 시험은 `python manage.py check_measurements --bridge-id BRIDGE_DEV --minutes 30`으로 점검한다. 장치별로 `received_at` 순서에서 `uptime_ms` 간격이 기준 주기(중앙값)의 1.5배를 넘으면 누락, `uptime_ms`와 `received_at`이 같은 행이 2건 이상이면 중복, `uptime_ms`가 줄면 재부팅으로 센다. 저장 지연(`ingested_at - received_at`)의 최소·중앙·95%·최대를 함께 출력한다. `--device-id`, `--from/--to`, `--gap-ms`, `--show`를 지원한다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
 
