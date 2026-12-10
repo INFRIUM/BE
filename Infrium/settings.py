@@ -163,4 +163,76 @@ REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.TokenAuthentication",
     ],
+    # 조회(GET·HEAD·OPTIONS)는 공개, 생성·수정·삭제는 로그인 토큰 필요.
+    # HW 수신(/measurements/)은 뷰에서 장치 토큰으로 따로 인증한다.
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.IsAuthenticatedOrReadOnly",
+    ],
 }
+
+
+# ==========================================
+# HW 장치 수신
+# ==========================================
+
+# 마지막 저장 후 이 시간(초)이 지나면 GET /devices/에서 is_stale=true.
+# HW는 약 1초마다 전송한다.
+DEVICE_STALE_AFTER_SECONDS = int(
+    os.getenv("DEVICE_STALE_AFTER_SECONDS", "10")
+)
+
+# POST /api/v1/measurements/batch/ 한 요청의 최대 항목 수.
+# 기본 전송 주기 10초(10건) + 통신 장애 후 밀린 데이터 재전송을 고려한 값.
+DEVICE_BATCH_MAX_ITEMS = int(
+    os.getenv("DEVICE_BATCH_MAX_ITEMS", "600")
+)
+
+# ==========================================
+# AI② → BE 위험등급 수신 (JSON 계약 v2)
+# ==========================================
+
+# GRADE_EVENT 한 요청의 최대 판정 수. 운영은 1건, 합성 시연 일괄 전송을 고려한 값.
+AI2_INGEST_MAX_EVENTS = int(
+    os.getenv("AI2_INGEST_MAX_EVENTS", "500")
+)
+
+# 실측 메시지에 bridge_id가 없을 때 AI①·AI②의 bridge(BOX/TRUSS)를
+# BE bridge_id로 바꾸는 표. 예: "BOX=BRIDGE_DEV,TRUSS=TRUSS_01"
+# 메시지에 bridge_id가 있으면 그 값을 우선한다.
+AI2_BRIDGE_ID_MAP = {
+    key.strip().upper(): value.strip()
+    for key, _, value in (
+        pair.partition("=")
+        for pair in os.getenv("AI2_BRIDGE_ID_MAP", "").split(",")
+        if "=" in pair
+    )
+    if key.strip() and value.strip()
+}
+
+# 합성 시연(demo=true)은 실측 교량과 섞지 않고 시연 전용 교량에 저장한다.
+# 처음 받을 때 자동으로 만든다.
+AI2_DEMO_BRIDGES = {
+    "BOX": ("DEMO_BOX", "STEEL_BOX"),
+    "TRUSS": ("DEMO_TRUSS", "STEEL_TRUSS"),
+}
+
+# GET /api/v1/bridge-ai-status/ 의 is_ai_stale 기준(초). AI_STATUS는 10초 주기.
+AI_STATUS_STALE_AFTER_SECONDS = int(
+    os.getenv("AI_STATUS_STALE_AFTER_SECONDS", "60")
+)
+
+# 충격 이벤트에 연결하는 1초 기록 범위: impact_at 전후 N분
+IMPACT_CONTEXT_MINUTES = int(
+    os.getenv("IMPACT_CONTEXT_MINUTES", "5")
+)
+
+# 구간 끝(impact_at + N분) 이후 이 시간(분)이 지나도 기록이 오지 않으면 INCOMPLETE
+IMPACT_COLLECTION_GRACE_MINUTES = int(
+    os.getenv("IMPACT_COLLECTION_GRACE_MINUTES", "10")
+)
+
+# HW 1초 기록 보관 기간(시간). prune_measurements가 이보다 오래된 행을 지운다
+# (충격 이벤트 전후 구간은 보존)
+MEASUREMENT_RETENTION_HOURS = int(
+    os.getenv("MEASUREMENT_RETENTION_HOURS", "24")
+)

@@ -6,6 +6,7 @@ from django.conf import settings
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 
 # =========================================================
@@ -482,6 +483,208 @@ class Measurement(models.Model):
 
 
 # =========================================================
+# 5-1. HW 장치 (ESP32)
+#
+# INFREUM HW-BE 통신 연동 명세 v0.1 8절 Device
+#
+# device_id는 ESP32 Wi-Fi MAC 주소다. 식별자일 뿐 인증 수단이
+# 아니므로, Pi4 → BE 수신은 장치별 Bearer 토큰으로 인증한다.
+# 토큰 원문은 저장하지 않고 SHA-256 해시만 저장한다.
+# =========================================================
+
+class Device(models.Model):
+    id = models.BigAutoField(
+        primary_key=True,
+    )
+
+    device_id = models.CharField(
+        max_length=64,
+        unique=True,
+        db_index=True,
+    )
+
+    bridge = models.ForeignKey(
+        Bridge,
+        on_delete=models.PROTECT,
+        related_name="devices",
+    )
+
+    name = models.CharField(
+        max_length=100,
+        blank=True,
+    )
+
+    # 사람이 읽는 설치 위치
+    location = models.CharField(
+        max_length=255,
+        blank=True,
+    )
+
+    # Digital Twin 모델 내부 좌표
+    model_x = models.FloatField(
+        null=True,
+        blank=True,
+    )
+
+    model_y = models.FloatField(
+        null=True,
+        blank=True,
+    )
+
+    model_z = models.FloatField(
+        null=True,
+        blank=True,
+    )
+
+    firmware_version = models.CharField(
+        max_length=50,
+        blank=True,
+    )
+
+    is_active = models.BooleanField(
+        default=True,
+    )
+
+    token_hash = models.CharField(
+        max_length=64,
+        blank=True,
+        db_index=True,
+        editable=False,
+    )
+
+    token_issued_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        editable=False,
+    )
+
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    updated_at = models.DateTimeField(
+        auto_now=True,
+    )
+
+    class Meta:
+        db_table = "devices"
+        ordering = ["device_id"]
+
+    def __str__(self):
+        return f"{self.device_id} ({self.bridge.bridge_id})"
+
+
+# =========================================================
+# 5-2. HW 구간 집계 계측값
+#
+# INFREUM HW-BE 통신 연동 명세 v0.1 3·4절
+#
+# ESP32가 약 1초 구간을 집계한 값 1건을 Pi4가 전달한다.
+# 필드명과 단위(g, °C, Hz)는 HW 계약을 그대로 유지한다.
+#
+# - received_at: Pi4 수신 시각 (계측 시각이 아님)
+# - measured_at: ESP32 1초 계측 구간 종료 시각(Pi4 UTC 환산), 선택
+# - ingested_at: Django 저장 시각
+# - temperature_c: 측정 실패 시 NULL (0으로 치환하지 않음)
+# - raw_payload: 수신 JSON 원본
+#
+# 측정값은 수정하지 않는다. 분석 결과는 별도 모델에 저장한다.
+# =========================================================
+
+class DeviceMeasurement(models.Model):
+    # 약 1초마다 1행이 쌓이므로 BigAutoField 사용
+    id = models.BigAutoField(
+        primary_key=True,
+    )
+
+    # Pi4 → BE 재전송 중복 방지용 UUID
+    # HW v0.1에는 아직 없으므로 선택값이다.
+    event_id = models.UUIDField(
+        null=True,
+        blank=True,
+        unique=True,
+    )
+
+    device = models.ForeignKey(
+        Device,
+        on_delete=models.PROTECT,
+        related_name="measurements",
+    )
+
+    bridge = models.ForeignKey(
+        Bridge,
+        on_delete=models.PROTECT,
+        related_name="device_measurements",
+    )
+
+    received_at = models.DateTimeField()
+
+    # 계측 구간 종료 시각. HW가 보내기 전 기록은 NULL.
+    measured_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    ingested_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    # 부팅 이후 경과 시간. 32비트 순환 값을 담기 위해 BigInteger 사용
+    uptime_ms = models.BigIntegerField()
+
+    # 구간 평균 가속도 (중력 성분 포함)
+    x_g = models.FloatField()
+    y_g = models.FloatField()
+    z_g = models.FloatField()
+
+    temperature_c = models.FloatField(
+        null=True,
+        blank=True,
+    )
+
+    temperature_valid = models.BooleanField()
+
+    vibration_rms_g = models.FloatField()
+    delta_peak_g = models.FloatField()
+
+    sampling_hz = models.FloatField()
+    samples = models.PositiveIntegerField()
+    clips = models.PositiveIntegerField()
+    missed = models.PositiveIntegerField()
+
+    raw_payload = models.JSONField()
+
+    # 재전송 본문 비교용 SHA-256 (정렬된 키의 JSON 기준)
+    # DB JSON 컬럼의 실수 표현 차이와 무관하게 비교하기 위해 둔다.
+    payload_hash = models.CharField(
+        max_length=64,
+    )
+
+    class Meta:
+        db_table = "device_measurements"
+
+        indexes = [
+            models.Index(
+                fields=["device", "received_at"]
+            ),
+            models.Index(
+                fields=["bridge", "received_at"]
+            ),
+            models.Index(
+                fields=["bridge", "measured_at"]
+            ),
+        ]
+
+        ordering = ["received_at", "id"]
+
+    def __str__(self):
+        return (
+            f"{self.device.device_id} / "
+            f"{self.received_at}"
+        )
+
+
+# =========================================================
 # 6. 분석 Window
 #
 # D13 window_id
@@ -519,6 +722,14 @@ class AnalysisWindow(models.Model):
 
     measurements = models.ManyToManyField(
         Measurement,
+        related_name="analysis_windows",
+        blank=True,
+    )
+
+    # HW 구간 집계값(DeviceMeasurement) 묶음
+    # AI①이 분석에 사용한 계측을 추적하는 데 사용한다.
+    device_measurements = models.ManyToManyField(
+        DeviceMeasurement,
         related_name="analysis_windows",
         blank=True,
     )
@@ -1043,6 +1254,285 @@ class AI2AnalysisResult(models.Model):
 
 
 # =========================================================
+# 8-1. 외부 서비스 토큰
+#
+# AI② → BE 수신(POST /api/v1/ai2-hw-grades/ingest/) 인증용.
+# 장치 토큰과 같이 SHA-256 해시만 저장하고 원문은 발급 때 한 번만 보여 준다.
+# 발급: python manage.py issue_service_token --name AI2
+# =========================================================
+class ServiceToken(models.Model):
+    id = models.BigAutoField(
+        primary_key=True,
+    )
+
+    name = models.CharField(
+        max_length=50,
+        unique=True,
+    )
+
+    token_hash = models.CharField(
+        max_length=64,
+        db_index=True,
+        editable=False,
+    )
+
+    is_active = models.BooleanField(
+        default=True,
+    )
+
+    issued_at = models.DateTimeField()
+
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    class Meta:
+        db_table = "service_tokens"
+        ordering = ["name"]
+
+    def __str__(self):
+        return f"{self.name} (active={self.is_active})"
+
+
+# =========================================================
+# 8-2. 충격 이상 이벤트 (AI② 계약 v2 GRADE_EVENT)
+#
+# 충격 1회 = 1행. impact_event_id(Pi4 생성 UUID)가 HW → AI① → AI② → BE
+# 전 구간의 키다. 같은 키 + 같은 내용은 중복, 다른 내용은 충돌(409).
+#
+# - impact_at: 실제 충격 시각 (Pi4 UTC)
+# - risk_level HELD이면 risk_score는 NULL (0으로 바꾸지 않음)
+# - display_mode: 받을 때 교량의 표시 모드 (GRADE/HOLD/DEMO)
+# - demo: 합성 시연. 실측과 섞어 조회하지 않는다.
+# =========================================================
+class ImpactRiskLevel(models.TextChoices):
+    NORMAL = "NORMAL", "정상"
+    CAUTION = "CAUTION", "주의"
+    WARNING = "WARNING", "경고"
+    DANGER = "DANGER", "위험"
+    HELD = "HELD", "판정 보류"
+
+
+class DisplayMode(models.TextChoices):
+    GRADE = "GRADE", "등급 표시"
+    HOLD = "HOLD", "AI 판정 보류"
+    DEMO = "DEMO", "합성 시연"
+
+
+class ImpactEvent(models.Model):
+    id = models.BigAutoField(
+        primary_key=True,
+    )
+
+    impact_event_id = models.UUIDField(
+        unique=True,
+    )
+
+    bridge = models.ForeignKey(
+        Bridge,
+        on_delete=models.PROTECT,
+        related_name="impact_events",
+    )
+
+    # AI①·AI②가 보낸 교량 구분 (BOX / TRUSS)
+    source_bridge = models.CharField(
+        max_length=30,
+    )
+
+    demo = models.BooleanField(
+        default=False,
+        db_index=True,
+    )
+
+    ai1_model = models.CharField(
+        max_length=100,
+    )
+
+    ai1_model_version = models.CharField(
+        max_length=50,
+    )
+
+    impact_at = models.DateTimeField()
+
+    judged_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    graded_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    score_ratio = models.FloatField(
+        null=True,
+        blank=True,
+    )
+
+    risk_score = models.FloatField(
+        null=True,
+        blank=True,
+        validators=[
+            MinValueValidator(0),
+            MaxValueValidator(100),
+        ],
+    )
+
+    risk_level = models.CharField(
+        max_length=20,
+        choices=ImpactRiskLevel.choices,
+    )
+
+    risk_level_ko = models.CharField(
+        max_length=20,
+        blank=True,
+    )
+
+    hold_code = models.CharField(
+        max_length=200,
+        blank=True,
+    )
+
+    hold_reason = models.TextField(
+        blank=True,
+    )
+
+    # 보류 화면 문구 (계약 v2 6절, AI②가 hold_code로 만든 값)
+    hold_text = models.CharField(
+        max_length=500,
+        blank=True,
+    )
+
+    reason = models.TextField(
+        blank=True,
+    )
+
+    display_mode = models.CharField(
+        max_length=10,
+        choices=DisplayMode.choices,
+    )
+
+    # AI① 지표 (ind_f1_hz 등). 상세 화면용 선택 값
+    indicators = models.JSONField(
+        default=dict,
+        blank=True,
+    )
+
+    schema_version = models.CharField(
+        max_length=50,
+    )
+
+    # 이 이벤트가 담긴 요청 원본 전체
+    raw_payload = models.JSONField()
+
+    # 이벤트 객체(events[] 한 항목)의 정렬 JSON SHA-256. 재전송 비교용
+    payload_hash = models.CharField(
+        max_length=64,
+    )
+
+    backend_received_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    class Meta:
+        db_table = "impact_events"
+
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(risk_score__isnull=True)
+                    | Q(risk_score__gte=0, risk_score__lte=100)
+                ),
+                name="impact_risk_score_between_0_100",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~Q(risk_level="HELD")
+                    | Q(risk_score__isnull=True)
+                ),
+                name="impact_held_has_no_score",
+            ),
+        ]
+
+        indexes = [
+            models.Index(
+                fields=["bridge", "impact_at"]
+            ),
+            models.Index(
+                fields=["demo", "impact_at"]
+            ),
+        ]
+
+        ordering = ["-impact_at", "-id"]
+
+    def __str__(self):
+        return f"{self.impact_event_id} {self.risk_level}"
+
+
+# =========================================================
+# 8-3. 교량별 AI 상태
+#
+# - ai_status_at·ai1_state: AI_STATUS(10초)로 갱신. 기록을 쌓지 않는다.
+# - display_mode·display_text·models: GRADE_EVENT의 bridges[]로 갱신
+# - latest_event: impact_at이 가장 늦은 이벤트 (도착 순서 아님)
+# =========================================================
+class BridgeAIState(models.Model):
+    id = models.BigAutoField(
+        primary_key=True,
+    )
+
+    bridge = models.OneToOneField(
+        Bridge,
+        on_delete=models.CASCADE,
+        related_name="ai_state",
+    )
+
+    ai_status_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    ai1_state = models.CharField(
+        max_length=30,
+        blank=True,
+    )
+
+    display_mode = models.CharField(
+        max_length=10,
+        choices=DisplayMode.choices,
+        blank=True,
+    )
+
+    display_text = models.CharField(
+        max_length=200,
+        blank=True,
+    )
+
+    models_state = models.JSONField(
+        default=list,
+        blank=True,
+    )
+
+    latest_event = models.ForeignKey(
+        ImpactEvent,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+
+    updated_at = models.DateTimeField(
+        auto_now=True,
+    )
+
+    class Meta:
+        db_table = "bridge_ai_states"
+
+    def __str__(self):
+        return f"{self.bridge_id} {self.display_mode or '-'}"
+
+
+# =========================================================
 # 9. 위험 알림
 #
 # D23 alert_id
@@ -1065,10 +1555,22 @@ class Alert(models.Model):
 
     # 같은 분석 결과를 반복 수신해도
     # 같은 알림을 중복 생성하지 않음
+    # 기존 v1 위험 결과 연결 (v2 이벤트 알림에는 없음)
     risk_result = models.OneToOneField(
         RiskResult,
         on_delete=models.CASCADE,
         related_name="alert",
+        null=True,
+        blank=True,
+    )
+
+    # AI② v2 충격 이벤트 알림. 이벤트 1건에 알림 최대 1건
+    impact_event = models.OneToOneField(
+        ImpactEvent,
+        on_delete=models.PROTECT,
+        related_name="alert",
+        null=True,
+        blank=True,
     )
 
     risk_level = models.CharField(
@@ -1225,3 +1727,201 @@ class OperationLog(models.Model):
 
     def __str__(self):
         return f"[{self.level}] {self.source} - {self.message[:30]}"
+
+# =========================================================
+# 12. 전문 모델 관리 (발표 자료 05. BE 설계안)
+#
+# - ExpertModel: AI① 전문 모델 단위 등록 정보. AI② 위험등급 버전은 필드로 둔다.
+# - BridgeModelAssignment: 교량에 실제 적용된 모델. 교체 시 ended_at을 채워 이력을 남긴다.
+# - ModelEvaluation: 교량별 모델 적합성 평가(판단은 AI, BE는 기록).
+#   AI 평가 전송 경로가 생기기 전에는 BE가 대신 등록하고 source=BE_REGISTERED로 구분한다.
+# =========================================================
+class ExpertModelRole(models.TextChoices):
+    PRIMARY = "PRIMARY", "주 모델"
+    AUXILIARY = "AUXILIARY", "보조 모델"
+
+
+class ExpertModelStatus(models.TextChoices):
+    DEVELOPING = "DEVELOPING", "개발 중"
+    VALIDATED = "VALIDATED", "검증 완료"
+    OPERATING = "OPERATING", "운영 적용"
+    EXCLUDED = "EXCLUDED", "적용 제외"
+
+
+class ExpertModel(models.Model):
+    model_id = models.CharField(
+        max_length=50,
+        unique=True,
+        db_index=True,
+    )
+
+    name = models.CharField(
+        max_length=100,
+    )
+
+    version = models.CharField(
+        max_length=30,
+        blank=True,
+    )
+
+    ai2_version = models.CharField(
+        max_length=50,
+        blank=True,
+    )
+
+    role = models.CharField(
+        max_length=10,
+        choices=ExpertModelRole.choices,
+        default=ExpertModelRole.PRIMARY,
+    )
+
+    status = models.CharField(
+        max_length=12,
+        choices=ExpertModelStatus.choices,
+        default=ExpertModelStatus.DEVELOPING,
+    )
+
+    target_bridge_type = models.CharField(
+        max_length=30,
+        choices=BridgeType.choices,
+        blank=True,
+    )
+
+    data_source = models.CharField(
+        max_length=200,
+        blank=True,
+    )
+
+    algorithm = models.CharField(
+        max_length=200,
+        blank=True,
+    )
+
+    required_sensors = models.JSONField(
+        default=list,
+        blank=True,
+    )
+
+    applicable_conditions = models.TextField(
+        blank=True,
+    )
+
+    validation_summary = models.TextField(
+        blank=True,
+    )
+
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    updated_at = models.DateTimeField(
+        auto_now=True,
+    )
+
+    class Meta:
+        db_table = "expert_models"
+        ordering = ["model_id"]
+
+    def __str__(self):
+        return f"{self.model_id} {self.version or '-'} ({self.status})"
+
+
+class BridgeModelAssignment(models.Model):
+    bridge = models.ForeignKey(
+        Bridge,
+        on_delete=models.CASCADE,
+        related_name="model_assignments",
+    )
+
+    model = models.ForeignKey(
+        ExpertModel,
+        on_delete=models.PROTECT,
+        related_name="assignments",
+    )
+
+    started_at = models.DateTimeField(
+        default=timezone.now,
+    )
+
+    ended_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    note = models.CharField(
+        max_length=200,
+        blank=True,
+    )
+
+    class Meta:
+        db_table = "bridge_model_assignments"
+        # 같은 교량·모델의 적용 중 기록은 하나만 둔다. MySQL은 조건부 고유 제약을
+        # 지원하지 않으므로 등록 코드(seed_expert_models, 관리자)에서 지킨다.
+        ordering = ["-started_at", "-id"]
+
+    def __str__(self):
+        state = "적용 중" if self.ended_at is None else "종료"
+        return f"{self.bridge.bridge_id} ← {self.model.model_id} ({state})"
+
+
+class EvaluationDecision(models.TextChoices):
+    APPLY = "APPLY", "적합 모델 있음"
+    HOLD = "HOLD", "판정 보류"
+
+
+class EvaluationSource(models.TextChoices):
+    AI = "AI", "AI 전송"
+    BE_REGISTERED = "BE_REGISTERED", "BE 대리 등록"
+
+
+class ModelEvaluation(models.Model):
+    bridge = models.ForeignKey(
+        Bridge,
+        on_delete=models.CASCADE,
+        related_name="model_evaluations",
+    )
+
+    decision = models.CharField(
+        max_length=10,
+        choices=EvaluationDecision.choices,
+    )
+
+    recommended_model = models.ForeignKey(
+        ExpertModel,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="evaluations",
+    )
+
+    reason = models.TextField(
+        blank=True,
+    )
+
+    validation_status = models.CharField(
+        max_length=30,
+        blank=True,
+    )
+
+    evaluated_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    source = models.CharField(
+        max_length=15,
+        choices=EvaluationSource.choices,
+        default=EvaluationSource.AI,
+    )
+
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    class Meta:
+        db_table = "model_evaluations"
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        model_id = self.recommended_model.model_id if self.recommended_model else "-"
+        return f"{self.bridge.bridge_id} {self.decision} {model_id}"
