@@ -41,8 +41,8 @@ EXPERT_MODELS = [
         "status": ExpertModelStatus.OPERATING,
         "target_bridge_type": TRUSS,
         "data_source": "HW 축소 트러스 모형 충격 후 원시 파형",
-        "algorithm": "충격 후 자유 진동 고유진동수 변화 (score_ratio)",
-        "required_sensors": ["3축 가속도 1개 (S1, 150mm)"],
+        "algorithm": "충격 후 자유 진동 고유진동수(f1) 변화 (score_ratio)",
+        "required_sensors": ["3축 가속도 1개 (S1, 300mm L/2)"],
         "applicable_conditions": "TRUSS 축소 모형, 충격 시험",
     },
     {
@@ -55,7 +55,7 @@ EXPERT_MODELS = [
         "target_bridge_type": TRUSS,
         "data_source": "HW 1초 기록 요약값",
         "algorithm": "1초 요약값 5분 기준 학습 후 임계 배수(score_ratio) 초과 감지",
-        "required_sensors": ["3축 가속도 1개 (S1)"],
+        "required_sensors": ["3축 가속도 1개 (S1, 300mm L/2)"],
         "applicable_conditions": "B2 보조, 충격 발생 시각 감지",
     },
     {
