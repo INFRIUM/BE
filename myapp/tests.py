@@ -1909,24 +1909,24 @@ class ExpertModelApiTests(TestCase):
 
         by_id = {row["model_id"]: row for row in response.data}
         self.assertEqual(
-            set(by_id), {"B2", "SHOCK", "A_TRUSS", "B_TRUSS", "C_TRUSS", "D_BOX"}
+            set(by_id), {"B2", "SHOCK", "A1", "B1", "C1", "D1"}
         )
         self.assertEqual(by_id["B2"]["version"], "1.0")
         self.assertEqual(by_id["B2"]["role"], "PRIMARY")
-        self.assertEqual(by_id["B2"]["status"], "OPERATING")
+        self.assertEqual(by_id["B2"]["status"], "VALIDATING")
         self.assertEqual(by_id["B2"]["applied_bridges"], ["BRIDGE_DEV"])
         self.assertEqual(by_id["SHOCK"]["role"], "AUXILIARY")
         self.assertEqual(by_id["SHOCK"]["applied_bridges"], ["BRIDGE_DEV"])
-        self.assertEqual(by_id["D_BOX"]["status"], "DEVELOPING")
-        self.assertEqual(by_id["D_BOX"]["applied_bridges"], [])
-        self.assertEqual(by_id["B2"]["validation_summary"], "")
+        self.assertEqual(by_id["D1"]["status"], "EXCLUDED")
+        self.assertEqual(by_id["D1"]["applied_bridges"], [])
+        self.assertIn("20/20", by_id["B2"]["validation_summary"])
 
         detail = self.client.get(f"{EXPERT_MODELS_URL}B2/")
         self.assertEqual(detail.status_code, 200)
         self.assertEqual(detail.data["model_id"], "B2")
 
-        filtered = self.client.get(EXPERT_MODELS_URL, {"status": "DEVELOPING"})
-        self.assertEqual(len(filtered.data), 4)
+        filtered = self.client.get(EXPERT_MODELS_URL, {"status": "EXCLUDED"})
+        self.assertEqual({row["model_id"] for row in filtered.data}, {"A1", "B1", "D1"})
 
     def test_seed_is_idempotent_and_keeps_edits(self):
         self.seed()
@@ -1954,10 +1954,10 @@ class ExpertModelApiTests(TestCase):
             bridge=self.bridge, model__model_id="B2"
         ).update(ended_at=timezone.now())
         BridgeModelAssignment.objects.create(
-            bridge=self.bridge, model=ExpertModel.objects.get(model_id="A_TRUSS")
+            bridge=self.bridge, model=ExpertModel.objects.get(model_id="C1")
         )
         response = self.client.get(f"/api/v1/bridges/{self.bridge.pk}/")
-        self.assertEqual(response.data["applied_model_id"], "A_TRUSS")
+        self.assertEqual(response.data["applied_model_id"], "C1")
         self.assertEqual(BridgeModelAssignment.objects.filter(bridge=self.bridge).count(), 3)
 
     def test_evaluation_list_and_latest_first(self):
@@ -1969,8 +1969,8 @@ class ExpertModelApiTests(TestCase):
         self.assertEqual(row["decision"], "APPLY")
         self.assertEqual(row["recommended_model_id"], "B2")
         self.assertEqual(row["source"], "BE_REGISTERED")
-        self.assertIsNone(row["evaluated_at"])
-        self.assertIsNone(row["validation_status"])
+        self.assertTrue(row["evaluated_at"].startswith("2026-12-10T01:53:45"))
+        self.assertEqual(row["validation_status"], "NOT_VALIDATED")
 
         ModelEvaluation.objects.create(
             bridge=self.bridge,
@@ -1989,6 +1989,7 @@ class ExpertModelApiTests(TestCase):
 
     def test_validation_status_falls_back_to_ai_state(self):
         self.seed()
+        ModelEvaluation.objects.update(validation_status="")
         BridgeAIState.objects.create(
             bridge=self.bridge,
             models_state=[{"model_family": "B2", "hw_state_code": "HW_SUITABLE"}],

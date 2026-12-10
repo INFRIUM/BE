@@ -1743,6 +1743,7 @@ class ExpertModelRole(models.TextChoices):
 
 class ExpertModelStatus(models.TextChoices):
     DEVELOPING = "DEVELOPING", "개발 중"
+    VALIDATING = "VALIDATING", "검증 중(판정 보류)"
     VALIDATED = "VALIDATED", "검증 완료"
     OPERATING = "OPERATING", "운영 적용"
     EXCLUDED = "EXCLUDED", "적용 제외"
