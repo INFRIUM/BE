@@ -6,6 +6,7 @@ from django.conf import settings
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 
 # =========================================================
@@ -1726,3 +1727,201 @@ class OperationLog(models.Model):
 
     def __str__(self):
         return f"[{self.level}] {self.source} - {self.message[:30]}"
+
+# =========================================================
+# 12. 전문 모델 관리 (발표 자료 05. BE 설계안)
+#
+# - ExpertModel: AI① 전문 모델 단위 등록 정보. AI② 위험등급 버전은 필드로 둔다.
+# - BridgeModelAssignment: 교량에 실제 적용된 모델. 교체 시 ended_at을 채워 이력을 남긴다.
+# - ModelEvaluation: 교량별 모델 적합성 평가(판단은 AI, BE는 기록).
+#   AI 평가 전송 경로가 생기기 전에는 BE가 대신 등록하고 source=BE_REGISTERED로 구분한다.
+# =========================================================
+class ExpertModelRole(models.TextChoices):
+    PRIMARY = "PRIMARY", "주 모델"
+    AUXILIARY = "AUXILIARY", "보조 모델"
+
+
+class ExpertModelStatus(models.TextChoices):
+    DEVELOPING = "DEVELOPING", "개발 중"
+    VALIDATED = "VALIDATED", "검증 완료"
+    OPERATING = "OPERATING", "운영 적용"
+    EXCLUDED = "EXCLUDED", "적용 제외"
+
+
+class ExpertModel(models.Model):
+    model_id = models.CharField(
+        max_length=50,
+        unique=True,
+        db_index=True,
+    )
+
+    name = models.CharField(
+        max_length=100,
+    )
+
+    version = models.CharField(
+        max_length=30,
+        blank=True,
+    )
+
+    ai2_version = models.CharField(
+        max_length=50,
+        blank=True,
+    )
+
+    role = models.CharField(
+        max_length=10,
+        choices=ExpertModelRole.choices,
+        default=ExpertModelRole.PRIMARY,
+    )
+
+    status = models.CharField(
+        max_length=12,
+        choices=ExpertModelStatus.choices,
+        default=ExpertModelStatus.DEVELOPING,
+    )
+
+    target_bridge_type = models.CharField(
+        max_length=30,
+        choices=BridgeType.choices,
+        blank=True,
+    )
+
+    data_source = models.CharField(
+        max_length=200,
+        blank=True,
+    )
+
+    algorithm = models.CharField(
+        max_length=200,
+        blank=True,
+    )
+
+    required_sensors = models.JSONField(
+        default=list,
+        blank=True,
+    )
+
+    applicable_conditions = models.TextField(
+        blank=True,
+    )
+
+    validation_summary = models.TextField(
+        blank=True,
+    )
+
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    updated_at = models.DateTimeField(
+        auto_now=True,
+    )
+
+    class Meta:
+        db_table = "expert_models"
+        ordering = ["model_id"]
+
+    def __str__(self):
+        return f"{self.model_id} {self.version or '-'} ({self.status})"
+
+
+class BridgeModelAssignment(models.Model):
+    bridge = models.ForeignKey(
+        Bridge,
+        on_delete=models.CASCADE,
+        related_name="model_assignments",
+    )
+
+    model = models.ForeignKey(
+        ExpertModel,
+        on_delete=models.PROTECT,
+        related_name="assignments",
+    )
+
+    started_at = models.DateTimeField(
+        default=timezone.now,
+    )
+
+    ended_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    note = models.CharField(
+        max_length=200,
+        blank=True,
+    )
+
+    class Meta:
+        db_table = "bridge_model_assignments"
+        # 같은 교량·모델의 적용 중 기록은 하나만 둔다. MySQL은 조건부 고유 제약을
+        # 지원하지 않으므로 등록 코드(seed_expert_models, 관리자)에서 지킨다.
+        ordering = ["-started_at", "-id"]
+
+    def __str__(self):
+        state = "적용 중" if self.ended_at is None else "종료"
+        return f"{self.bridge.bridge_id} ← {self.model.model_id} ({state})"
+
+
+class EvaluationDecision(models.TextChoices):
+    APPLY = "APPLY", "적합 모델 있음"
+    HOLD = "HOLD", "판정 보류"
+
+
+class EvaluationSource(models.TextChoices):
+    AI = "AI", "AI 전송"
+    BE_REGISTERED = "BE_REGISTERED", "BE 대리 등록"
+
+
+class ModelEvaluation(models.Model):
+    bridge = models.ForeignKey(
+        Bridge,
+        on_delete=models.CASCADE,
+        related_name="model_evaluations",
+    )
+
+    decision = models.CharField(
+        max_length=10,
+        choices=EvaluationDecision.choices,
+    )
+
+    recommended_model = models.ForeignKey(
+        ExpertModel,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="evaluations",
+    )
+
+    reason = models.TextField(
+        blank=True,
+    )
+
+    validation_status = models.CharField(
+        max_length=30,
+        blank=True,
+    )
+
+    evaluated_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    source = models.CharField(
+        max_length=15,
+        choices=EvaluationSource.choices,
+        default=EvaluationSource.AI,
+    )
+
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+    )
+
+    class Meta:
+        db_table = "model_evaluations"
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        model_id = self.recommended_model.model_id if self.recommended_model else "-"
+        return f"{self.bridge.bridge_id} {self.decision} {model_id}"

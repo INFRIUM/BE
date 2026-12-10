@@ -33,14 +33,18 @@ from .models import (
     BridgeAIState,
     DeviceMeasurement,
     DisplayMode,
+    ExpertModel,
     ImpactEvent,
+    ModelEvaluation,
     ServiceToken,
 )
 from .serializers import (
     BridgeAIStateSerializer,
     DeviceMeasurementSerializer,
+    ExpertModelSerializer,
     ImpactEventDetailSerializer,
     ImpactEventSerializer,
+    ModelEvaluationSerializer,
 )
 from .views import _ingest_error, _parse_datetime_param, _parse_int_param
 
@@ -580,3 +584,46 @@ class BridgeAIStatusViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
             maximum=86400,
         )
         return context
+
+
+# =========================================================
+# 전문 모델 관리 (조회 전용, 등록은 관리자·seed_expert_models)
+# =========================================================
+class ExpertModelViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = ExpertModel.objects.prefetch_related("assignments__bridge")
+    serializer_class = ExpertModelSerializer
+    lookup_field = "model_id"
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+
+        status_value = self.request.query_params.get("status")
+        bridge_type = self.request.query_params.get("bridge_type")
+
+        if status_value:
+            queryset = queryset.filter(status=status_value)
+
+        if bridge_type:
+            queryset = queryset.filter(target_bridge_type=bridge_type)
+
+        return queryset.order_by("model_id")
+
+
+class ModelEvaluationViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = ModelEvaluation.objects.select_related(
+        "bridge", "bridge__ai_state", "recommended_model"
+    )
+    serializer_class = ModelEvaluationSerializer
+
+    def get_queryset(self):
+        # 최신순: AI 판단 시각(evaluated_at), 없으면 등록 시각(created_at).
+        queryset = super().get_queryset().annotate(
+            sort_at=Coalesce("evaluated_at", "created_at")
+        )
+
+        bridge_id = self.request.query_params.get("bridge_id")
+
+        if bridge_id:
+            queryset = queryset.filter(bridge__bridge_id=bridge_id)
+
+        return queryset.order_by("-sort_at", "-id")

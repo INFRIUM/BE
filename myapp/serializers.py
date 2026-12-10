@@ -22,6 +22,10 @@ from .models import (
     OperationLog,
     ImpactEvent,
     BridgeAIState,
+    ExpertModel,
+    BridgeModelAssignment,
+    ModelEvaluation,
+    ExpertModelRole,
 )
 
 User = get_user_model()
@@ -120,6 +124,9 @@ class LoginSerializer(serializers.Serializer):
 # 교량
 # =========================================================
 class BridgeSerializer(serializers.ModelSerializer):
+    # 현재 적용 중인 주 모델(PRIMARY). 없으면 null.
+    applied_model_id = serializers.SerializerMethodField()
+
     class Meta:
         model = Bridge
         fields = "__all__"
@@ -127,6 +134,18 @@ class BridgeSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
+
+    def get_applied_model_id(self, bridge):
+        assignment = (
+            bridge.model_assignments.filter(
+                ended_at__isnull=True,
+                model__role=ExpertModelRole.PRIMARY,
+            )
+            .select_related("model")
+            .order_by("-started_at", "-id")
+            .first()
+        )
+        return assignment.model.model_id if assignment else None
 
 
 # =========================================================
@@ -986,3 +1005,86 @@ class BridgeAIStateSerializer(serializers.ModelSerializer):
             settings.AI_STATUS_STALE_AFTER_SECONDS,
         )
         return seconds > stale_after
+
+
+# =========================================================
+# 전문 모델 관리
+# =========================================================
+class ExpertModelSerializer(serializers.ModelSerializer):
+    applied_bridges = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ExpertModel
+        fields = [
+            "model_id",
+            "name",
+            "version",
+            "ai2_version",
+            "role",
+            "status",
+            "target_bridge_type",
+            "data_source",
+            "algorithm",
+            "required_sensors",
+            "applicable_conditions",
+            "validation_summary",
+            "applied_bridges",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+    def get_applied_bridges(self, expert_model):
+        return sorted(
+            assignment.bridge.bridge_id
+            for assignment in expert_model.assignments.all()
+            if assignment.ended_at is None
+        )
+
+
+class ModelEvaluationSerializer(serializers.ModelSerializer):
+    bridge_id = serializers.CharField(
+        source="bridge.bridge_id",
+        read_only=True,
+    )
+
+    recommended_model_id = serializers.CharField(
+        source="recommended_model.model_id",
+        read_only=True,
+        default=None,
+    )
+
+    validation_status = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ModelEvaluation
+        fields = [
+            "id",
+            "bridge_id",
+            "decision",
+            "recommended_model_id",
+            "reason",
+            "validation_status",
+            "evaluated_at",
+            "source",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_validation_status(self, evaluation):
+        # 평가에 값이 없으면 AI②가 보낸 교량 상태(models[].hw_state_code)에서 찾는다.
+        if evaluation.validation_status:
+            return evaluation.validation_status
+
+        model = evaluation.recommended_model
+        state = getattr(evaluation.bridge, "ai_state", None)
+
+        if model is None or state is None:
+            return None
+
+        for entry in state.models_state or []:
+            if not isinstance(entry, dict):
+                continue
+            if model.model_id in (entry.get("model_family"), entry.get("ai1_model")):
+                return entry.get("hw_state_code") or None
+
+        return None

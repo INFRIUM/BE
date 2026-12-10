@@ -174,6 +174,16 @@ erDiagram
 
 `ServiceToken`은 외부 서비스 수신 토큰이다. `name`(예: `AI2`), `token_hash`(SHA-256), `is_active`, `issued_at`을 저장하며 원문은 `python manage.py issue_service_token --name AI2` 실행 때 한 번만 출력된다. 다시 발급하면 기존 토큰은 무효가 되고 `--deactivate`로 수신을 막는다.
 
+### 2.11.2 ExpertModel · `expert_models`, BridgeModelAssignment · `bridge_model_assignments`, ModelEvaluation · `model_evaluations`
+
+발표 자료(05. BE) 전문 모델 관리 설계안의 구현이다. 모델 선택 판단은 AI가 하고 BE는 모델 정보 제공·선택 결과 기록·이력 관리를 맡는다.
+
+- `ExpertModel`: AI① 전문 모델 단위 등록 정보. `model_id`(고유, 예: `B2`), `name`, `version`, `ai2_version`(함께 쓰는 AI② 위험등급 계약), `role`(`PRIMARY` 주 모델 / `AUXILIARY` 보조 모델), `status`(`DEVELOPING` 개발 중 → `VALIDATED` 검증 완료 → `OPERATING` 운영 적용, `EXCLUDED` 적용 제외), `target_bridge_type`, `data_source`, `algorithm`, `required_sensors`(문자열 배열), `applicable_conditions`, `validation_summary`.
+- `BridgeModelAssignment`: 교량에 실제 적용된 모델. `ended_at`이 `NULL`이면 적용 중이고, 모델을 바꿀 때는 기존 행의 `ended_at`을 채우고 새 행을 추가해 이력을 남긴다. 같은 교량·모델의 적용 중 행은 하나만 둔다(MySQL은 조건부 고유 제약을 지원하지 않아 등록 코드에서 지킨다).
+- `ModelEvaluation`: 교량별 모델 적합성 평가. `decision`(`APPLY` 적합 모델 있음 / `HOLD` 판정 보류), `recommended_model`(`HOLD`이면 `NULL`), `reason`, `validation_status`, `evaluated_at`(AI 판단 시각, 모르면 `NULL`), `source`(`AI` / `BE_REGISTERED`), `created_at`. AI가 BE로 평가를 보내는 경로는 아직 없으므로, 그 전까지 AI 결정은 BE가 `BE_REGISTERED`로 대신 기록한다.
+
+등록·수정은 Django 관리자 화면과 `python manage.py seed_expert_models`로 한다. 명령은 B2·SHOCK(AI-2#27 합의)와 발표 자료 04. AI①의 후보 A~D(`A_TRUSS`, `B_TRUSS`, `C_TRUSS`, `D_BOX`, 상태 `DEVELOPING`)를 등록하고, `BRIDGE_DEV`에 B2(주)·SHOCK(보조) 적용과 B2 평가 1건(`BE_REGISTERED`)을 만든다. 이미 있는 행은 덮어쓰지 않는다. AI①에게 받지 않은 값(`validation_summary`, 후보 모델 버전)은 비워 둔다.
+
 ### 2.12 AlertStatusHistory · `alert_status_history`
 
 `alert`, `from_status`, `to_status`, nullable `changed_by`, `changed_at`, `note`로 실제 상태 변경을 기록한다. 알림 상태 수정과 이력 추가는 한 트랜잭션에서 처리하며 목록을 변경 시각 최신순으로 조회한다.
@@ -501,6 +511,21 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 
 `GET /api/v1/ai2-analysis-results/` 및 `GET /api/v1/ai2-analysis-results/{pk}/`로 조회한다. 필터는 `bridge_id`, `window_id`, `experiment_id`, `damage_class`, `processing_status`다. `window_id`는 `source_window_id`에 적용되고, `bridge_id`는 연결된 Window의 교량을 사용해 미매칭 결과를 제외한다. 정렬은 `-backend_received_at, -id`다. FE는 Window에 연결된 결과의 센서·부재·좌표를 추가 조회해 시각화할 수 있다. `GET /api/v1/sensors/?bridge_id=BRIDGE-01`은 교량의 센서 목록과 위치 필드를 제공한다.
 
+### 6.4.1 전문 모델 관리 조회 (FE)
+
+모두 조회 전용이며 인증 없이 읽는다. 페이지네이션이 없어 데이터가 없으면 `[]`를 반환한다.
+
+| 경로 | 내용 |
+| --- | --- |
+| `GET /api/v1/expert-models/` | 전문 모델 목록. 필터 `status`, `bridge_type`. `model_id` 순 |
+| `GET /api/v1/expert-models/{model_id}/` | 단건 |
+| `GET /api/v1/model-evaluations/?bridge_id=BRIDGE_DEV` | 교량별 적합성 평가. 최신순(`evaluated_at`, 없으면 `created_at`) 정렬이므로 첫 건이 최신 결과 |
+| `GET /api/v1/bridges/` | 교량 응답에 `applied_model_id`(적용 중인 주 모델, 없으면 `null`) 추가 |
+
+- `expert-models` 응답: `model_id`, `name`, `version`, `ai2_version`, `role`, `status`, `target_bridge_type`, `data_source`, `algorithm`, `required_sensors`, `applicable_conditions`, `validation_summary`, `applied_bridges`(적용 중인 교량 `bridge_id` 배열), `updated_at`.
+- `model-evaluations` 응답: `id`, `bridge_id`, `decision`, `recommended_model_id`, `reason`, `validation_status`, `evaluated_at`, `source`, `created_at`. `validation_status`가 비어 있으면 AI②가 보낸 교량 상태(`bridge-ai-status`의 `models[]`)에서 같은 모델의 `hw_state_code`를 찾아 넣고, 없으면 `null`이다.
+- `bridge_id`는 교량의 문자열 식별자(`BRIDGE_DEV`)이며 교량 응답의 숫자 `id`와 다르다.
+
 ### 6.5 일반 리소스 라우팅
 
 아래 경로는 모두 `/api/v1/` 기준이다. CRUD 리소스는 컬렉션의 GET/POST, 단건의 GET/PUT/PATCH/DELETE가 등록된다.
@@ -514,10 +539,11 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 | `risk-results/`, `alerts/`, `operation-logs/` | 위험 결과·알림·운영 로그 관리 |
 | `ai2-analysis-results/` | 목록/단건 읽기와 별도 Ingest |
 | `alert-histories/` | 상태 변경 이력 목록/단건 읽기 |
+| `expert-models/`, `model-evaluations/` | 전문 모델 목록·교량별 적합성 평가 읽기(6.4.1). 등록은 관리자 화면·`seed_expert_models` |
 
 ## 7. API 검증 현황
 
-`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령, `measured_at` 선택 수신·형식 검증, AI② v2 수신(서비스 토큰, 저장·중복·충돌, `HELD` 점수 규칙, 알림 정책, 교량 식별·시연 분리, `AI_STATUS`, `latest_event` 순서)과 충격 이벤트·전후 1초 기록·수집 상태·교량 AI 상태 조회, 서비스 토큰 발급 명령, 시험 이벤트 명령(알림 생성·`HOLD` 미생성·삭제·표시 상태 복구), 1초 기록 보관 정리 명령(보관 기간·충격 구간·`measured_at` 기준)이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 113건 통과를 확인했다.
+`myapp/tests.py`는 HW 수신 계약을 자동 검증한다. 대상은 단건·일괄 정상 저장과 필드 보존, 일괄 부분 재전송·전체 재전송·충돌·항목 오류 시 전체 거절·최대 건수, 온도 실패 `null/false`, 타입·범위·필수값 오류, `NaN` 거절, 토큰 없음·불일치·비활성 장치·장치/교량 불일치, `event_id` 재전송 `200`과 본문 충돌 `409`, 조회 정렬·`after_id`·`limit`·필터, 수정 불가, 장치 `is_stale`, Window의 `device_measurements` 연결, 이동한 `sensor-measurements/batch/`, 등록 명령의 토큰 발급·재발급, 조회 공개·쓰기 인증 권한, 알림 `after_id`·`bridge_id`·생성/수정/삭제 차단·읽음과 상태 변경 분리, 누락 점검 명령, `measured_at` 선택 수신·형식 검증, AI② v2 수신(서비스 토큰, 저장·중복·충돌, `HELD` 점수 규칙, 알림 정책, 교량 식별·시연 분리, `AI_STATUS`, `latest_event` 순서)과 충격 이벤트·전후 1초 기록·수집 상태·교량 AI 상태 조회, 서비스 토큰 발급 명령, 시험 이벤트 명령(알림 생성·`HOLD` 미생성·삭제·표시 상태 복구), 1초 기록 보관 정리 명령(보관 기간·충격 구간·`measured_at` 기준), 전문 모델 관리(빈 목록 `[]`, 등록 명령의 중복 방지·수정값 유지, 교량 `applied_model_id`의 주 모델·교체 이력, 평가 최신순·`validation_status` 대체값, 조회 전용)이다. `python manage.py test myapp`으로 실행하며 MySQL 테스트 DB(`test_infrium_db`)를 생성한다. 2026-12-10 로컬 MySQL에서 113건 통과를 확인했다. 전문 모델 관리 추가 후 120건 통과를 확인했다(같은 날, 로컬 MySQL).
 
 HW 연속 전송 시험은 `python manage.py check_measurements --bridge-id BRIDGE_DEV --minutes 30`으로 점검한다. 장치별로 `received_at` 순서에서 `uptime_ms` 간격이 기준 주기(중앙값)의 1.5배를 넘으면 누락, `uptime_ms`와 `received_at`이 같은 행이 2건 이상이면 중복, `uptime_ms`가 줄면 재부팅으로 센다. 저장 지연(`ingested_at - received_at`)의 최소·중앙·95%·최대를 함께 출력한다. `--device-id`, `--from/--to`, `--gap-ms`, `--show`를 지원한다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
 
@@ -559,6 +585,7 @@ HW 연속 전송 시험은 `python manage.py check_measurements --bridge-id BRID
 | AI① | Window·이상 결과 모델과 API, 입력 JSON 보관 필드, Window–HW 계측 연결 | AI①은 HW 원시 파형을 CSV로 직접 받아 BE와 직접 연동하지 않음(PR #7 코멘트). 남은 BE 작업 없음 |
 | AI② | 계약 v2 수신(`GRADE_EVENT`·`AI_STATUS`, 서비스 토큰, `impact_event_id` 중복·충돌, `HELD`·`null` 보존, 시연 분리), 충격 이벤트·전후 1초 기록·교량 AI 상태 조회, 자동 테스트. v1 수신은 기록용 | AI② 실측 연동(HW → AI① → AI② → BE, #27 7556465513 순서 3–5). 합성 시연은 쓰지 않는다(AI② 공지). 1초 기록 보관 정리는 `prune_measurements`로 구현, 정기 실행 설정은 운영 환경에서 |
 | 인증·알림 | 토큰 흐름, 조회 공개·쓰기 인증, 알림 목록·`after_id`·요약·읽음·상태 변경·이력, 알림 생성·수정·삭제 API 차단, v2 이벤트 알림 자동 생성(실측·`GRADE`·`WARNING`/`DANGER`) | FE 알림 정책 최종 답변(#27 안 A/B) 반영 |
+| 전문 모델 관리 | 모델 목록·교량 적용 이력·적합성 평가 모델, 조회 API(`expert-models`, `model-evaluations`, 교량 `applied_model_id`), 관리자 등록, `seed_expert_models`, 자동 테스트 | AI가 평가 결과를 BE로 보내는 수신 API(형식 합의 후), 충격 이벤트 ↔ 모델 연결, AI①의 검증 요약·후보 모델 정보 반영 |
 | 데이터 규모와 FE | 인덱스 및 조회 API | 실제 FE/디지털 트윈 연결 검증, 페이지네이션, 다운샘플링, 장기 보관 |
 
 개발 우선순위는 **MySQL에서 API 검증 → 외부 연동 권한과 식별자 확정 → ESP32·Window·AI①·AI②·FE 통합 → RiskScore/RiskLevel 검증과 자동 알림 → 부하 측정 기반 최적화** 순으로 제안한다. 고주파 계측은 초당 입력 건수, 배치 지연, 재전송률, 시계열 응답 크기를 측정한 뒤 삽입 방식·페이지 크기·시각화 샘플링·원본 보존 기간을 정한다. 전체 구현률은 파트별 실행 검증 기준이 확정된 뒤 계산한다.

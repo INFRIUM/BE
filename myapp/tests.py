@@ -27,7 +27,10 @@ from .models import (
     AnalysisWindow,
     Bridge,
     BridgeAIState,
+    BridgeModelAssignment,
+    ExpertModel,
     ImpactEvent,
+    ModelEvaluation,
     ServiceToken,
     Device,
     DeviceMeasurement,
@@ -1867,3 +1870,136 @@ class CreateTestImpactEventCleanupDisplayTests(TestCase):
         state.refresh_from_db()
         self.assertEqual(state.display_mode, "")
         self.assertEqual(state.display_text, "")
+
+
+# =========================================================
+# 전문 모델 관리: 모델 목록·적합성 평가·교량 적용 모델
+# =========================================================
+EXPERT_MODELS_URL = "/api/v1/expert-models/"
+EVALUATIONS_URL = "/api/v1/model-evaluations/"
+
+
+class ExpertModelApiTests(TestCase):
+
+    def setUp(self):
+        self.client = APIClient()
+        self.bridge = Bridge.objects.create(
+            bridge_id="BRIDGE_DEV", bridge_type="STEEL_TRUSS"
+        )
+        self.other_bridge = Bridge.objects.create(
+            bridge_id="BOX_01", bridge_type="STEEL_BOX"
+        )
+
+    def seed(self):
+        call_command("seed_expert_models", stdout=io.StringIO())
+
+    def test_empty_lists(self):
+        self.assertEqual(self.client.get(EXPERT_MODELS_URL).data, [])
+        response = self.client.get(EVALUATIONS_URL, {"bridge_id": "BRIDGE_DEV"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [])
+
+        response = self.client.get(f"/api/v1/bridges/{self.bridge.pk}/")
+        self.assertIsNone(response.data["applied_model_id"])
+
+    def test_seed_and_model_list(self):
+        self.seed()
+        response = self.client.get(EXPERT_MODELS_URL)
+        self.assertEqual(response.status_code, 200)
+
+        by_id = {row["model_id"]: row for row in response.data}
+        self.assertEqual(
+            set(by_id), {"B2", "SHOCK", "A_TRUSS", "B_TRUSS", "C_TRUSS", "D_BOX"}
+        )
+        self.assertEqual(by_id["B2"]["version"], "1.0")
+        self.assertEqual(by_id["B2"]["role"], "PRIMARY")
+        self.assertEqual(by_id["B2"]["status"], "OPERATING")
+        self.assertEqual(by_id["B2"]["applied_bridges"], ["BRIDGE_DEV"])
+        self.assertEqual(by_id["SHOCK"]["role"], "AUXILIARY")
+        self.assertEqual(by_id["SHOCK"]["applied_bridges"], ["BRIDGE_DEV"])
+        self.assertEqual(by_id["D_BOX"]["status"], "DEVELOPING")
+        self.assertEqual(by_id["D_BOX"]["applied_bridges"], [])
+        self.assertEqual(by_id["B2"]["validation_summary"], "")
+
+        detail = self.client.get(f"{EXPERT_MODELS_URL}B2/")
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.data["model_id"], "B2")
+
+        filtered = self.client.get(EXPERT_MODELS_URL, {"status": "DEVELOPING"})
+        self.assertEqual(len(filtered.data), 4)
+
+    def test_seed_is_idempotent_and_keeps_edits(self):
+        self.seed()
+        ExpertModel.objects.filter(model_id="B2").update(validation_summary="AI① 검증")
+        self.seed()
+
+        self.assertEqual(ExpertModel.objects.count(), 6)
+        self.assertEqual(BridgeModelAssignment.objects.count(), 2)
+        self.assertEqual(ModelEvaluation.objects.count(), 1)
+        self.assertEqual(
+            ExpertModel.objects.get(model_id="B2").validation_summary, "AI① 검증"
+        )
+
+    def test_applied_model_id_on_bridge(self):
+        self.seed()
+        response = self.client.get(f"/api/v1/bridges/{self.bridge.pk}/")
+        # 보조 모델(SHOCK)이 아니라 주 모델이 나온다.
+        self.assertEqual(response.data["applied_model_id"], "B2")
+
+        listing = {row["bridge_id"]: row for row in self.client.get("/api/v1/bridges/").data}
+        self.assertIsNone(listing["BOX_01"]["applied_model_id"])
+
+        # 모델 교체: 이전 적용은 종료로 남고 새 모델이 적용 모델이 된다.
+        BridgeModelAssignment.objects.filter(
+            bridge=self.bridge, model__model_id="B2"
+        ).update(ended_at=timezone.now())
+        BridgeModelAssignment.objects.create(
+            bridge=self.bridge, model=ExpertModel.objects.get(model_id="A_TRUSS")
+        )
+        response = self.client.get(f"/api/v1/bridges/{self.bridge.pk}/")
+        self.assertEqual(response.data["applied_model_id"], "A_TRUSS")
+        self.assertEqual(BridgeModelAssignment.objects.filter(bridge=self.bridge).count(), 3)
+
+    def test_evaluation_list_and_latest_first(self):
+        self.seed()
+        response = self.client.get(EVALUATIONS_URL, {"bridge_id": "BRIDGE_DEV"})
+        self.assertEqual(len(response.data), 1)
+        row = response.data[0]
+        self.assertEqual(row["bridge_id"], "BRIDGE_DEV")
+        self.assertEqual(row["decision"], "APPLY")
+        self.assertEqual(row["recommended_model_id"], "B2")
+        self.assertEqual(row["source"], "BE_REGISTERED")
+        self.assertIsNone(row["evaluated_at"])
+        self.assertIsNone(row["validation_status"])
+
+        ModelEvaluation.objects.create(
+            bridge=self.bridge,
+            decision="HOLD",
+            reason="정상 거동 데이터 부족",
+            validation_status="NOT_VALIDATED",
+            evaluated_at=timezone.now() + timedelta(minutes=1),
+        )
+        response = self.client.get(EVALUATIONS_URL, {"bridge_id": "BRIDGE_DEV"})
+        self.assertEqual([r["decision"] for r in response.data], ["HOLD", "APPLY"])
+        self.assertIsNone(response.data[0]["recommended_model_id"])
+        self.assertEqual(response.data[0]["source"], "AI")
+
+        other = self.client.get(EVALUATIONS_URL, {"bridge_id": "BOX_01"})
+        self.assertEqual(other.data, [])
+
+    def test_validation_status_falls_back_to_ai_state(self):
+        self.seed()
+        BridgeAIState.objects.create(
+            bridge=self.bridge,
+            models_state=[{"model_family": "B2", "hw_state_code": "HW_SUITABLE"}],
+        )
+        response = self.client.get(EVALUATIONS_URL, {"bridge_id": "BRIDGE_DEV"})
+        self.assertEqual(response.data[0]["validation_status"], "HW_SUITABLE")
+
+    def test_read_only(self):
+        self.seed()
+        login(self.client)
+        response = self.client.post(EXPERT_MODELS_URL, {"model_id": "X"}, format="json")
+        self.assertEqual(response.status_code, 405)
+        response = self.client.post(EVALUATIONS_URL, {}, format="json")
+        self.assertEqual(response.status_code, 405)

@@ -29,7 +29,9 @@ from .views import (
 from .impact_views import (
     AI2HwGradeIngestView,
     BridgeAIStatusViewSet,
+    ExpertModelViewSet,
     ImpactEventViewSet,
+    ModelEvaluationViewSet,
 )
 
 
@@ -64,6 +66,10 @@ router.register(
     BridgeAIStatusViewSet,
     basename="bridge-ai-status",
 )
+
+# 전문 모델 관리: 모델 목록·교량별 적합성 평가 (조회 전용)
+router.register(r"expert-models", ExpertModelViewSet)
+router.register(r"model-evaluations", ModelEvaluationViewSet)
 
 
 # =========================================================
