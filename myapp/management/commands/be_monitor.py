@@ -13,7 +13,7 @@
 import json
 import statistics
 import urllib.request
-from datetime import timedelta
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -51,7 +51,73 @@ def _api_alive(port):
         return False
 
 
-def collect(bridge_id, minutes, api_port):
+def _part(method, uri, agent):
+    if uri.startswith("/api/v1/measurements") and method == "POST":
+        return "HW"
+    if agent.startswith("infrium-edge-monitor"):
+        return "HW"
+    if uri.startswith("/api/v1/ai2-"):
+        return "AI2"
+    if "Mozilla" in agent:
+        return "FE"
+    return "ETC"
+
+
+def ngrok_status(ngrok_port):
+    # ngrok 에이전트 로컬 API(기본 4040)에서 터널과 최근 요청을 읽는다.
+    result = {"ok": False, "public_url": None, "parts": {}, "requests": []}
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{ngrok_port}/api/tunnels", timeout=1) as r:
+            tunnels = json.load(r).get("tunnels", [])
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{ngrok_port}/api/requests/http?limit=100", timeout=1
+        ) as r:
+            requests = json.load(r).get("requests", [])
+    except Exception:
+        return result
+
+    result["ok"] = bool(tunnels)
+    if tunnels:
+        result["public_url"] = tunnels[0].get("public_url")
+
+    now = timezone.now()
+    parts = {key: {"last_at": None, "since": None, "count_1m": 0, "errors": 0, "total": 0,
+                   "last_uri": None, "last_status": None} for key in ("HW", "AI2", "FE")}
+    rows = []
+    for req in requests:
+        try:
+            start = datetime.fromisoformat(req["start"])
+        except (KeyError, ValueError):
+            continue
+        method = req["request"].get("method", "")
+        uri = req["request"].get("uri", "")
+        agent = (req["request"].get("headers", {}).get("User-Agent") or [""])[0]
+        status = (req.get("response") or {}).get("status_code", 0)
+        part = _part(method, uri, agent)
+        rows.append({
+            "at": start.isoformat(), "part": part, "method": method, "uri": uri,
+            "status": status, "ms": round(req.get("duration", 0) / 1e6),
+        })
+        info = parts.get(part)
+        if info is None:
+            continue
+        info["total"] += 1
+        if status == 0 or status >= 400:
+            info["errors"] += 1
+        if (now - start).total_seconds() <= 60:
+            info["count_1m"] += 1
+        if info["last_at"] is None:
+            info["last_at"] = start.isoformat()
+            info["since"] = _secs(now, start)
+            info["last_uri"] = f"{method} {uri}"
+            info["last_status"] = status
+
+    result["parts"] = parts
+    result["requests"] = rows[:60]
+    return result
+
+
+def collect(bridge_id, minutes, api_port, ngrok_port=4040):
     now = timezone.now()
     since = now - timedelta(minutes=minutes)
     kst_midnight = (now + timedelta(hours=9)).replace(
@@ -241,6 +307,7 @@ def collect(bridge_id, minutes, api_port):
         "bridge_id": bridge_id,
         "minutes": minutes,
         "server": {"db": True, "api": _api_alive(api_port), "api_port": api_port},
+        "ngrok": ngrok_status(ngrok_port),
         "hw": {
             "devices": devices,
             "rows_window": len(series_rows),
@@ -266,10 +333,12 @@ class Command(BaseCommand):
         parser.add_argument("--port", type=int, default=8765)
         parser.add_argument("--api-port", type=int, default=8000)
         parser.add_argument("--bridge-id", default="BRIDGE_DEV")
+        parser.add_argument("--ngrok-port", type=int, default=4040)
 
     def handle(self, *args, **options):
         bridge_id = options["bridge_id"]
         api_port = options["api_port"]
+        ngrok_port = options["ngrok_port"]
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -292,7 +361,7 @@ class Command(BaseCommand):
                     elif url.path == "/data":
                         query = parse_qs(url.query)
                         minutes = max(1, min(60, int(query.get("minutes", ["10"])[0])))
-                        payload = collect(bridge_id, minutes, api_port)
+                        payload = collect(bridge_id, minutes, api_port, ngrok_port)
                         self._send(200, json.dumps(payload, ensure_ascii=False), "application/json")
                     else:
                         self._send(404, "not found", "text/plain")
@@ -367,6 +436,14 @@ PAGE = r"""<!DOCTYPE html>
          border-radius:6px; display:none; white-space:pre; z-index:10; }
   .err { color:var(--danger); font-size:13px; margin-bottom:10px; }
   select { font-size:12px; margin-left:8px; }
+  .links { display:grid; grid-template-columns:1.2fr 1fr 1fr 1fr; gap:10px; margin-top:6px; }
+  .link { border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  .link .name { font-size:12px; color:var(--muted); }
+  .link .st { font-size:16px; font-weight:700; margin:4px 0; }
+  .link .meta { font-size:12px; color:var(--muted); line-height:1.5; word-break:break-all; }
+  tr.dim td { color:#a8a8a8; }
+  .p-HW { color:#4a7a2a; font-weight:700; } .p-AI2 { color:#8a4fb0; font-weight:700; }
+  .p-FE { color:#2f6db0; font-weight:700; } .p-ETC { color:#888; }
 </style>
 </head>
 <body>
@@ -382,6 +459,11 @@ PAGE = r"""<!DOCTYPE html>
     <div class="card"><div class="label">HW 1초 기록 (HW → BE)</div><div class="big" id="c-hw">-</div><div class="small" id="c-hw-s"></div></div>
     <div class="card"><div class="label">AI② 상태 (AI_STATUS)</div><div class="big" id="c-ai">-</div><div class="small" id="c-ai-s"></div></div>
     <div class="card"><div class="label">오늘 실측 판정 · 알림</div><div class="big" id="c-ev">-</div><div class="counts" id="c-ev-s"></div></div>
+  </div>
+
+  <div class="panel">
+    <h2>연동 상태 (외부 요청 · ngrok)</h2>
+    <div class="links" id="links"></div>
   </div>
 
   <div class="panel">
@@ -404,6 +486,14 @@ PAGE = r"""<!DOCTYPE html>
       <h2>수신 기록 (HW · AI② · FE)</h2>
       <div class="feed" id="feed"></div>
     </div>
+  </div>
+
+  <div class="panel">
+    <h2>서버 요청 기록 (ngrok, 최신순)</h2>
+    <div class="legend">FE 정기 조회(200)는 흐리게 · 4xx/5xx·무응답은 빨강</div>
+    <div class="scroll" style="max-height:300px"><table>
+      <thead><tr><th>시각 (KST)</th><th>파트</th><th>요청</th><th class="num">상태</th><th class="num">처리 ms</th></tr></thead>
+      <tbody id="t-req"></tbody></table></div>
   </div>
 
   <div class="panel">
@@ -498,6 +588,39 @@ function chart(d) {
   svg.innerHTML = s;
 }
 
+const PART = {HW:"HW → BE", AI2:"AI② → BE", FE:"FE → BE", ETC:"기타"};
+function links(d) {
+  const n = d.ngrok;
+  const dot = c => `<span class="dot" style="background:var(--${c})"></span>`;
+  let html = `<div class="link"><div class="name">외부 주소 (ngrok → 127.0.0.1:${d.server.api_port})</div>`
+    + (n.ok ? `<div class="st ok">${dot("ok")}연결됨</div><div class="meta">${n.public_url || ""}</div>`
+            : `<div class="st bad">${dot("danger")}ngrok 응답 없음</div><div class="meta">ngrok이 꺼졌거나 4040 API가 닫혀 있음</div>`)
+    + `</div>`;
+  const limits = {HW:[20,60], AI2:[30,120], FE:[30,120]};
+  ["HW","AI2","FE"].forEach(k => {
+    const p = (n.parts || {})[k];
+    if (!n.ok || !p) { html += `<div class="link"><div class="name">${PART[k]}</div><div class="st mute">-</div></div>`; return; }
+    const c = p.since === null ? "bad" : cls(p.since, limits[k][0], limits[k][1]);
+    const color = c === "ok" ? "ok" : c === "warn" ? "warning" : "danger";
+    const errTxt = p.errors ? `<span class="bad">오류 ${p.errors}</span>` : "오류 0";
+    html += `<div class="link"><div class="name">${PART[k]}</div>
+      <div class="st ${c}">${dot(color)}${p.since === null ? "요청 없음" : ago(p.since)}</div>
+      <div class="meta">최근 1분 ${p.count_1m}건 · ${errTxt} (최근 ${p.total}건 중)<br>${p.last_uri ? p.last_uri.slice(0,60) + " → " + p.last_status : ""}</div></div>`;
+  });
+  $("links").innerHTML = html;
+}
+
+function reqs(d) {
+  const rs = (d.ngrok && d.ngrok.requests) || [];
+  $("t-req").innerHTML = rs.map(r => {
+    const bad = r.status === 0 || r.status >= 400;
+    const dim = r.part === "FE" && r.method === "GET" && r.status === 200;
+    return `<tr class="${dim ? "dim" : ""}"><td>${kstT(r.at)}</td><td class="p-${r.part}">${PART[r.part]}</td>
+      <td>${r.method} ${r.uri.length > 70 ? r.uri.slice(0,70) + "…" : r.uri}</td>
+      <td class="num ${bad ? "c-bad" : ""}">${r.status || "무응답"}</td><td class="num">${r.ms}</td></tr>`;
+  }).join("") || '<tr><td colspan="5" class="c-mute">ngrok 요청 기록 없음</td></tr>';
+}
+
 function events(d) {
   $("t-events").innerHTML = d.events.map(e => {
     const dc = e.delay > 300 ? "c-bad" : e.delay > 30 ? "c-warn" : "";
@@ -538,7 +661,7 @@ async function tick() {
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     $("err").textContent = "";
-    cards(d); chart(d); events(d); rows(d); feed(d);
+    cards(d); links(d); chart(d); events(d); rows(d); feed(d); reqs(d);
   } catch (e) {
     $("err").textContent = "갱신 실패: " + e.message;
     $("c-server").innerHTML = '<span class="bad">모니터 연결 끊김</span>';

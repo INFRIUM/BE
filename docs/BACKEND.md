@@ -547,7 +547,7 @@ Idempotency는 이미 저장된 결과의 `message_id`가 같고, 파싱된 `raw
 
 HW 연속 전송 시험은 `python manage.py check_measurements --bridge-id BRIDGE_DEV --minutes 30`으로 점검한다. 장치별로 `received_at` 순서에서 `uptime_ms` 간격이 기준 주기(중앙값)의 1.5배를 넘으면 누락, `uptime_ms`와 `received_at`이 같은 행이 2건 이상이면 중복, `uptime_ms`가 줄면 재부팅으로 센다. 저장 지연(`ingested_at - received_at`)의 최소·중앙·95%·최대를 함께 출력한다. `--device-id`, `--from/--to`, `--gap-ms`, `--show`를 지원한다. 실제 Pi4 송신과 ngrok 경유 종단 시험은 HW 송신 모듈 구현 후 진행한다.
 
-실시간 상태는 `python manage.py be_monitor`로 본다. `http://127.0.0.1:8765`에 HW 1초 기록 수신(마지막 저장, 수신률, 공백, 포화·누락), AI② 상태와 실측 판정(충격 → BE 시간), 알림·FE 처리 기록을 3초마다 갱신해 보여 준다. 127.0.0.1에만 열리므로 ngrok(8000 전달)으로는 외부에서 열 수 없고, DB는 읽기만 한다. `--port`, `--api-port`, `--bridge-id`를 지원한다.
+실시간 상태는 `python manage.py be_monitor`로 본다. `http://127.0.0.1:8765`에 HW 1초 기록 수신(마지막 저장, 수신률, 공백, 포화·누락), 파트별 외부 요청 상태(ngrok 로컬 API 4040: HW·AI②·FE 마지막 요청·오류 수·요청 기록), AI② 상태와 실측 판정(충격 → BE 시간), 알림·FE 처리 기록을 3초마다 갱신해 보여 준다. 127.0.0.1에만 열리므로 ngrok(8000 전달)으로는 외부에서 열 수 없고, DB는 읽기만 한다. `--port`, `--api-port`, `--ngrok-port`, `--bridge-id`를 지원한다.
 
 1초 기록 보관은 `python manage.py prune_measurements`로 정리한다. 시각 기준(`measured_at`, 없으면 `received_at`)이 `MEASUREMENT_RETENTION_HOURS`(기본 24시간)보다 오래된 행을 지우되, 실측 충격 이벤트의 `impact_at` ± `IMPACT_CONTEXT_MINUTES` 구간과 AnalysisWindow(v1)에 연결된 행은 남긴다. `--dry-run`으로 대상 수를 먼저 확인하고 `--hours`로 기간을 바꾼다. 지워진 기록을 HW가 다시 보내면 새 행으로 저장된다.
 
