@@ -2,7 +2,7 @@
 
 - 작성일: 2026-12-10
 - 대상: FE 담당
-- 게시: (확인 후 게시)
+- 게시: [INFRIUM/FE#3 BE 안내](https://github.com/INFRIUM/FE/issues/3#issuecomment-7571892666)
 - 받은 내용
   - FE 문의(메신저): 전문 모델 관리 화면 연동용 조회 API 요청. 모델 목록(`model_id`, `name`, `version` 외 선택 필드), 교량별 모델 적합성 평가(`bridge_id`, `decision`, `recommended_model_id`, `reason`, `validation_status`, 최신 구분 시각, 없으면 `[]`), 교량 조회의 `applied_model_id`, `BRIDGE_DEV` 응답 예시
 - 근거: 발표 자료 05. BE(전문 모델 관리 설계안), 04. AI①(후보 모델 A~D), AI-2#27(B2·SHOCK)
